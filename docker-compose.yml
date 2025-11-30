@@ -1,0 +1,56 @@
+version: '3.8'
+
+services:
+  # Rust Backend Service
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - DATABASE_URL=sqlite:./secure_messaging.db
+      - RUST_LOG=debug
+      - HOST=0.0.0.0
+      - PORT=8080
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Flutter Web Service
+  frontend-web:
+    build:
+      context: ./frontend/secure_messaging_app
+      dockerfile: Dockerfile.web
+    ports:
+      - "3000:3000"
+    environment:
+      - API_BASE_URL=http://localhost:8080
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  # Development database (SQLite)
+  database:
+    image: nouchka/sqlite3
+    volumes:
+      - ./data/secure_messaging.db:/var/lib/secure_messaging.db
+    restart: unless-stopped
+
+  # Redis for caching (optional)
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  database_data:
