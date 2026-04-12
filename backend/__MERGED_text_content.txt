@@ -1,0 +1,2162 @@
+
+==================================================
+FILE: Dockerfile
+==================================================
+# Multi-stage Dockerfile for Rust backend
+FROM rust:1.70 as builder
+
+# Install dependencies
+RUN apt-get update && apt-get install -y \
+    pkg-config \
+    libssl-dev \
+    libcairo2-dev \
+    libglib2.0-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set working directory
+WORKDIR /app
+
+# Copy Cargo files
+COPY Cargo.toml Cargo.lock ./
+
+# Create a dummy main.rs to build dependencies
+RUN mkdir src && echo 'fn main() { println!("Hello World"); }' > src/main.rs
+
+# Build dependencies
+RUN cargo build --release
+
+# Copy source code
+COPY src ./src
+
+# Build the application
+RUN cargo build --release
+
+# Runtime stage
+FROM debian:bookworm-slim
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y \
+    libssl3 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create app directory
+WORKDIR /app
+
+# Copy binary from builder
+COPY --from=builder /app/target/release/secure-messaging-backend ./secure-messaging-backend
+
+# Create data directory
+RUN mkdir -p /app/data
+
+# Expose port
+EXPOSE 8080
+
+# Set environment variables
+ENV DATABASE_URL=sqlite:./data/secure_messaging.db
+ENV RUST_LOG=info
+ENV HOST=0.0.0.0
+ENV PORT=8080
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/api/health || exit 1
+
+# Run the application
+CMD ["./secure-messaging-backend"]
+
+==================================================
+FILE: Cargo.toml
+==================================================
+[package]
+name = "secure-messaging-backend"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Web framework
+actix-web = "4.4"
+actix-cors = "0.6"
+actix-files = "0.6"
+actix-web-actors = "4.2"
+
+# Async runtime
+tokio = { version = "1.34", features = ["full"] }
+tokio-util = "0.7"
+
+# Networking
+libp2p = { version = "0.51", features = ["noise", "tcp", "dns", "websocket", "identify", "ping", "kad"] }
+libp2p-pubsub = "0.43"
+libp2p-bluetooth = "0.3"
+futures = "0.3"
+
+# Cryptography
+ring = "0.17"
+rust-crypto = "0.2"
+base64 = "0.21"
+hmac = "0.12"
+sha2 = "0.10"
+aes = "0.8"
+chacha20poly1305 = "0.10"
+
+# Database
+sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "sqlite", "json"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+prost = "0.12"
+prost-types = "0.12"
+
+# UUID generation
+uuid = { version = "1.6", features = ["v4"] }
+
+# Environment and logging
+dotenv = "0.15"
+env_logger = "0.10"
+log = "0.4"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Date/time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Error handling
+anyhow = "1.0"
+thiserror = "1.0"
+
+[build-dependencies]
+tonic-build = "0.10"
+
+[features]
+default = []
+mesh-networking = ["libp2p-bluetooth"]
+bluetooth = ["libp2p-bluetooth"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+==================================================
+FILE: src/api.rs
+==================================================
+use actix_web::{
+    web, App, HttpResponse, HttpRequest, Responder, web::Data,
+    HttpServer, post, get, delete, put
+};
+use serde_json::json;
+use uuid::Uuid;
+use chrono::Utc;
+
+use crate::models::*;
+use crate::storage::Database;
+use crate::crypto::CryptoService;
+use crate::mesh::p2p::MessagingBehaviour;
+
+pub mod server {
+    use super::*;
+    use crate::crypto::CryptoService;
+    use libp2p::PeerId;
+
+    /// Create the app configuration
+    pub fn create_app_config(database: Database, peer_id: String) -> AppConfig {
+        AppConfig {
+            database,
+            crypto_service: CryptoService::new(b"demo_master_key_32_bytes_long_for_demo"),
+            peer_id,
+        }
+    }
+
+    /// Application configuration container
+    pub struct AppConfig {
+        pub database: Database,
+        pub crypto_service: CryptoService,
+        pub peer_id: String,
+    }
+}
+
+use crate::server::AppConfig;
+
+// ========================
+// User Management Endpoints
+// ========================
+
+/// Create a new user
+#[post("/api/users")]
+async fn create_user(
+    user_data: web::Json<serde_json::Value>,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+    let crypto_service = &app_data.crypto_service;
+
+    // Extract user data (simplified - in production validate properly)
+    let username = user_data.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let display_name = user_data.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
+
+    if username.is_empty() {
+        return HttpResponse::BadRequest()
+            .json(json!({"error": "Username is required"}));
+    }
+
+    // Generate key pair
+    let (private_key, public_key) = match crypto_service.generate_keypair() {
+        Ok(keys) => keys,
+        Err(_) => return HttpResponse::InternalServerError()
+            .json(json!({"error": "Key generation failed"})),
+    };
+
+    // Create user
+    let user = User::new(
+        username.to_string(),
+        display_name.to_string(),
+        public_key,
+    );
+
+    // Save to database
+    match database.save_user(&user).await {
+        Ok(_) => HttpResponse::Created()
+            .json(json!({
+                "success": true,
+                "data": {
+                    "id": user.id.to_string(),
+                    "username": user.username,
+                    "display_name": user.display_name,
+                    "public_key": base64::engine::general_purpose::STANDARD.encode(&user.public_key),
+                    "created_at": user.created_at.to_rfc3339()
+                },
+                "message": "User created successfully"
+            })),
+        Err(_) => HttpResponse::InternalServerError()
+            .json(json!({"error": "Failed to save user"})),
+    }
+}
+
+/// Get user by ID
+#[get("/api/users/{user_id}")]
+async fn get_user(
+    path: web::Path<String>,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+
+    match Uuid::parse_str(&path) {
+        Ok(user_id) => {
+            match database.get_user(user_id).await {
+                Ok(Some(user)) => HttpResponse::Ok()
+                    .json(ApiResponse::success(json!({
+                        "id": user.id.to_string(),
+                        "username": user.username,
+                        "display_name": user.display_name,
+                        "public_key": base64::engine::general_purpose::STANDARD.encode(&user.public_key),
+                        "online_status": user.online_status,
+                        "last_seen": user.last_seen.to_rfc3339()
+                    }))),
+                Ok(None) => HttpResponse::NotFound()
+                    .json(ApiResponse::error("User not found".to_string())),
+                Err(_) => HttpResponse::InternalServerError()
+                    .json(ApiResponse::error("Database error".to_string())),
+            }
+        }
+        Err(_) => HttpResponse::BadRequest()
+            .json(ApiResponse::error("Invalid user ID".to_string())),
+    }
+}
+
+/// Get user by username
+#[get("/api/users/username/{username}")]
+async fn get_user_by_username(
+    path: web::Path<String>,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+    let username = path.into_inner();
+
+    match database.get_user_by_username(&username).await {
+        Ok(Some(user)) => HttpResponse::Ok()
+            .json(ApiResponse::success(json!({
+                "id": user.id.to_string(),
+                "username": user.username,
+                "display_name": user.display_name,
+                "public_key": base64::engine::general_purpose::STANDARD.encode(&user.public_key),
+                "online_status": user.online_status,
+                "last_seen": user.last_seen.to_rfc3339()
+            }))),
+        Ok(None) => HttpResponse::NotFound()
+            .json(ApiResponse::error("User not found".to_string())),
+        Err(_) => HttpResponse::InternalServerError()
+            .json(ApiResponse::error("Database error".to_string())),
+    }
+}
+
+// ========================
+// Message Endpoints
+// ========================
+
+/// Send a message
+#[post("/api/messages")]
+async fn send_message(
+    message_data: web::Json<serde_json::Value>,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+    let crypto_service = &app_data.crypto_service;
+
+    // Extract message data (simplified)
+    let sender_id = message_data.get("sender_id").and_then(|v| v.as_str()).unwrap_or("");
+    let content = message_data.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let message_type = message_data.get("message_type").and_then(|v| v.as_str()).unwrap_or("direct");
+
+    if sender_id.is_empty() || content.is_empty() {
+        return HttpResponse::BadRequest()
+            .json(json!({"error": "Sender ID and content are required"}));
+    }
+
+    // Parse sender ID
+    match Uuid::parse_str(sender_id) {
+        Ok(sender_uuid) => {
+            // Create message
+            let mut message = Message::new(
+                sender_uuid,
+                content.to_string(),
+                match message_type {
+                    "channel" => MessageType::Channel,
+                    "system" => MessageType::System,
+                    "emergency" => MessageType::Emergency,
+                    _ => MessageType::Direct,
+                },
+            );
+
+            // Encrypt message
+            match crypto_service.encrypt_message(&message) {
+                Ok(encrypted_message) => {
+                    // Save encrypted message
+                    match database.save_encrypted_message(&encrypted_message).await {
+                        Ok(_) => {
+                            message.encrypted = true;
+                            database.save_message(&message).await.ok(); // Ignore errors for demo
+                            
+                            HttpResponse::Created()
+                                .json(ApiResponse::success(json!({
+                                    "message_id": message.id.to_string(),
+                                    "encrypted": true,
+                                    "encryption_method": "AES-256-GCM",
+                                    "created_at": message.created_at.to_rfc3339()
+                                })))
+                        }
+                        Err(_) => HttpResponse::InternalServerError()
+                            .json(ApiResponse::error("Failed to save encrypted message".to_string())),
+                    }
+                }
+                Err(_) => HttpResponse::InternalServerError()
+                    .json(ApiResponse::error("Encryption failed".to_string())),
+            }
+        }
+        Err(_) => HttpResponse::BadRequest()
+            .json(ApiResponse::error("Invalid sender ID".to_string())),
+    }
+}
+
+/// Get direct messages for a user
+#[get("/api/messages/direct/{user_id}")]
+async fn get_direct_messages(
+    path: web::Path<String>,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+
+    match Uuid::parse_str(&path) {
+        Ok(user_id) => {
+            match database.get_direct_messages(user_id).await {
+                Ok(messages) => {
+                    let message_list: Vec<_> = messages.into_iter().map(|msg| {
+                        json!({
+                            "id": msg.id.to_string(),
+                            "sender_id": msg.sender_id.to_string(),
+                            "content": msg.content,
+                            "message_type": format!("{:?}", msg.message_type),
+                            "created_at": msg.created_at.to_rfc3339(),
+                            "encrypted": msg.encrypted
+                        })
+                    }).collect();
+
+                    HttpResponse::Ok()
+                        .json(ApiResponse::success(message_list))
+                }
+                Err(_) => HttpResponse::InternalServerError()
+                    .json(ApiResponse::error("Failed to fetch messages".to_string())),
+            }
+        }
+        Err(_) => HttpResponse::BadRequest()
+            .json(ApiResponse::error("Invalid user ID".to_string())),
+    }
+}
+
+// ========================
+// P2P Network Endpoints
+// ========================
+
+/// Get P2P network status
+#[get("/api/network/status")]
+async fn get_network_status(
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let peer_id = &app_data.peer_id;
+    
+    HttpResponse::Ok()
+        .json(ApiResponse::success(json!({
+            "peer_id": peer_id,
+            "status": "online",
+            "protocol_version": "1.0.0",
+            "capabilities": ["messaging", "mesh-networking", "encryption"],
+            "timestamp": Utc::now().to_rfc3339()
+        })))
+}
+
+/// Get discovered P2P nodes
+#[get("/api/network/nodes")]
+async fn get_network_nodes(
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+
+    match database.get_all_p2p_nodes().await {
+        Ok(nodes) => {
+            let node_list: Vec<_> = nodes.into_iter().map(|node| {
+                json!({
+                    "peer_id": node.peer_id,
+                    "multiaddr": node.multiaddr,
+                    "last_seen": node.last_seen.to_rfc3339(),
+                    "is_relay": node.is_relay,
+                    "is_mesh_node": node.is_mesh_node
+                })
+            }).collect();
+
+            HttpResponse::Ok()
+                .json(ApiResponse::success(node_list))
+        }
+        Err(_) => HttpResponse::InternalServerError()
+            .json(ApiResponse::error("Failed to fetch network nodes".to_string())),
+    }
+}
+
+/// Register as a P2P node
+#[post("/api/network/register")]
+async fn register_network_node(
+    node_data: web::Json<serde_json::Value>,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+
+    // Extract node data
+    let peer_id = node_data.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
+    let multiaddr = node_data.get("multiaddr").and_then(|v| v.as_str()).unwrap_or("");
+
+    if peer_id.is_empty() {
+        return HttpResponse::BadRequest()
+            .json(json!({"error": "Peer ID is required"}));
+    }
+
+    // Create node info
+    let node_info = NodeInfo {
+        peer_id: peer_id.to_string(),
+        multiaddr: multiaddr.to_string(),
+        public_key: vec![], // Would extract from node_data in production
+        last_seen: Utc::now(),
+        is_relay: false,
+        battery_level: None,
+        is_mesh_node: true,
+    };
+
+    match database.save_p2p_node(&node_info).await {
+        Ok(_) => HttpResponse::Created()
+            .json(ApiResponse::with_message(true, "Node registered successfully".to_string())),
+        Err(_) => HttpResponse::InternalServerError()
+            .json(ApiResponse::error("Failed to register node".to_string())),
+    }
+}
+
+// ========================
+// Health and Stats Endpoints
+// ========================
+
+/// Health check endpoint
+#[get("/api/health")]
+async fn health_check() -> impl Responder {
+    HttpResponse::Ok()
+        .json(json!({
+            "status": "healthy",
+            "timestamp": Utc::now().to_rfc3339(),
+            "version": "0.1.0"
+        }))
+}
+
+/// Get application statistics
+#[get("/api/stats")]
+async fn get_stats(
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+
+    match database.get_stats().await {
+        Ok(stats) => HttpResponse::Ok()
+            .json(ApiResponse::success(json!({
+                "users": stats.user_count,
+                "messages": stats.message_count,
+                "p2p_nodes": stats.node_count,
+                "database_size_bytes": stats.database_size,
+                "uptime": "N/A", // Would calculate in production
+                "timestamp": Utc::now().to_rfc3339()
+            }))),
+        Err(_) => HttpResponse::InternalServerError()
+            .json(ApiResponse::error("Failed to fetch statistics".to_string())),
+    }
+}
+
+/// Clean up old data
+#[post("/api/maintenance/cleanup")]
+async fn maintenance_cleanup(
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let database = &app_data.database;
+
+    match database.cleanup_old_data().await {
+        Ok(_) => HttpResponse::Ok()
+            .json(ApiResponse::with_message(true, "Cleanup completed".to_string())),
+        Err(_) => HttpResponse::InternalServerError()
+            .json(ApiResponse::error("Cleanup failed".to_string())),
+    }
+}
+
+// ========================
+// WebSocket Upgrade Handler
+// ========================
+
+/// Upgrade HTTP connection to WebSocket
+#[get("/api/ws")]
+async fn websocket_handler(
+    req: HttpRequest,
+    stream: web::Payload,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let peer_id = &app_data.peer_id;
+    
+    // In a real implementation, you would use actix-web-actors for WebSocket support
+    // For now, return a simple response
+    HttpResponse::Ok()
+        .json(json!({
+            "message": "WebSocket endpoint",
+            "peer_id": peer_id,
+            "protocol": "wss://secure-messaging/ws"
+        }))
+}
+
+// ========================
+// Utility Endpoints
+// ========================
+
+/// Test encryption endpoint
+#[post("/api/crypto/test")]
+async fn test_encryption(
+    crypto_data: web::Json<serde_json::Value>,
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let crypto_service = &app_data.crypto_service;
+
+    let message_text = crypto_data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+
+    if message_text.is_empty() {
+        return HttpResponse::BadRequest()
+            .json(json!({"error": "Message is required"}));
+    }
+
+    // Create a test message
+    let test_message = Message::new(
+        Uuid::new_v4(),
+        message_text.to_string(),
+        MessageType::Direct,
+    );
+
+    match crypto_service.encrypt_message(&test_message) {
+        Ok(encrypted) => {
+            HttpResponse::Ok()
+                .json(ApiResponse::success(json!({
+                    "original_message": test_message.content,
+                    "encrypted_content": base64::engine::general_purpose::STANDARD.encode(&encrypted.encrypted_content),
+                    "encryption_method": format!("{:?}", encrypted.encryption_metadata.method),
+                    "key_id": encrypted.encryption_metadata.key_id
+                })))
+        }
+        Err(_) => HttpResponse::InternalServerError()
+            .json(ApiResponse::error("Encryption test failed".to_string())),
+    }
+}
+
+/// Generate key pair
+#[post("/api/crypto/generate-keys")]
+async fn generate_keypair(
+    app_data: web::Data<AppConfig>,
+) -> impl Responder {
+    let crypto_service = &app_data.crypto_service;
+
+    match crypto_service.generate_keypair() {
+        Ok((private_key, public_key)) => {
+            HttpResponse::Ok()
+                .json(ApiResponse::success(json!({
+                    "private_key": base64::engine::general_purpose::STANDARD.encode(&private_key),
+                    "public_key": base64::engine::general_purpose::STANDARD.encode(&public_key)
+                })))
+        }
+        Err(_) => HttpResponse::InternalServerError()
+            .json(ApiResponse::error("Key generation failed".to_string())),
+    }
+}
+
+==================================================
+FILE: src/main.rs
+==================================================
+use std::env;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+mod api;
+mod crypto;
+mod mesh;
+mod models;
+mod storage;
+
+use api::server::create_app_config;
+use mesh::p2p::start_p2p_node;
+use storage::database::Database;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Initialize tracing
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "secure_messaging=debug,tokio=warn,warn".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    log::info!("Starting Secure Messaging Backend...");
+
+    // Load environment variables
+    dotenv::dotenv().ok();
+
+    // Initialize database
+    let database = Database::new("secure_messaging.db").await?;
+    log::info!("Database initialized successfully");
+
+    // Initialize P2P node
+    let peer_id = start_p2p_node().await?;
+    log::info!("P2P node started with peer ID: {}", peer_id);
+
+    // Create HTTP server
+    let app_config = create_app_config(database.clone(), peer_id);
+
+    // Start the server
+    let host = env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port = env::var("PORT")
+        .unwrap_or_else(|_| "8080".to_string())
+        .parse::<u16>()?;
+
+    log::info!("Server starting on http://{}:{}", host, port);
+
+    actix_web::HttpServer::new(move || {
+        actix_web::App::new()
+            .app_data(app_config.clone())
+            .wrap(actix_cors::Cors::default()
+                .allow_any_origin()
+                .allow_any_method()
+                .allow_any_header())
+    })
+    .bind((host.as_str(), port))?
+    .run()
+    .await?;
+
+    Ok(())
+}
+
+==================================================
+FILE: src/storage.rs
+==================================================
+use sqlx::{Sqlite, Pool};
+use rusqlite::{Connection, Result as RusqliteResult, params};
+use uuid::Uuid;
+use std::path::Path;
+use tokio::sync::RwLock;
+use chrono::{DateTime, Utc};
+
+use crate::models::*;
+
+pub mod database {
+    use super::*;
+
+    /// Database service that manages SQLite operations
+    pub struct Database {
+        pub pool: Pool<Sqlite>,
+        connection: RwLock<Connection>,
+    }
+
+    impl Database {
+        /// Initialize database with migrations
+        pub async fn new(db_path: &str) -> Result<Self, sqlx::Error> {
+            let database_url = format!("sqlite:{}", db_path);
+            
+            // Create connection pool
+            let pool = Pool::new(&database_url).await?;
+            
+            // Create direct connection for synchronous operations
+            let connection = Connection::open(db_path)?;
+            
+            // Run migrations
+            Self::create_tables(&connection)?;
+            
+            Ok(Self {
+                pool,
+                connection: RwLock::new(connection),
+            })
+        }
+
+        /// Create database tables
+        fn create_tables(connection: &Connection) -> RusqliteResult<()> {
+            connection.execute_batch(r#"
+                -- Users table
+                CREATE TABLE IF NOT EXISTS users (
+                    id BLOB PRIMARY KEY,
+                    username TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL,
+                    public_key BLOB NOT NULL,
+                    created_at TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    online_status TEXT NOT NULL DEFAULT 'Offline',
+                    is_verified BOOLEAN NOT NULL DEFAULT FALSE
+                );
+
+                -- Messages table
+                CREATE TABLE IF NOT EXISTS messages (
+                    id BLOB PRIMARY KEY,
+                    sender_id BLOB NOT NULL,
+                    recipient_id BLOB,
+                    channel_id BLOB,
+                    content TEXT NOT NULL,
+                    message_type TEXT NOT NULL,
+                    encryption_method TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    encrypted BOOLEAN NOT NULL DEFAULT FALSE,
+                    mesh_path TEXT
+                );
+
+                -- Channels table
+                CREATE TABLE IF NOT EXISTS channels (
+                    id BLOB PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    created_by BLOB NOT NULL,
+                    is_public BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TEXT NOT NULL,
+                    member_count INTEGER NOT NULL DEFAULT 0
+                );
+
+                -- P2P Nodes table
+                CREATE TABLE IF NOT EXISTS p2p_nodes (
+                    id BLOB PRIMARY KEY,
+                    peer_id TEXT UNIQUE NOT NULL,
+                    multiaddr TEXT NOT NULL,
+                    public_key BLOB NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    is_relay BOOLEAN NOT NULL DEFAULT FALSE,
+                    battery_level INTEGER,
+                    is_mesh_node BOOLEAN NOT NULL DEFAULT FALSE
+                );
+
+                -- Mesh connections table
+                CREATE TABLE IF NOT EXISTS mesh_connections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    from_peer_id TEXT NOT NULL,
+                    to_peer_id TEXT NOT NULL,
+                    connection_type TEXT NOT NULL,
+                    signal_strength INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                -- Encrypted messages table
+                CREATE TABLE IF NOT EXISTS encrypted_messages (
+                    message_id BLOB PRIMARY KEY,
+                    encrypted_content BLOB NOT NULL,
+                    key_id TEXT NOT NULL,
+                    iv BLOB NOT NULL,
+                    signature BLOB NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(message_id) REFERENCES messages(id)
+                );
+
+                -- Message analysis table (for AI features)
+                CREATE TABLE IF NOT EXISTS message_analysis (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id BLOB NOT NULL,
+                    sentiment_score REAL,
+                    spam_probability REAL,
+                    language_detected TEXT,
+                    has_threats BOOLEAN,
+                    compressed BOOLEAN,
+                    compression_ratio REAL,
+                    FOREIGN KEY(message_id) REFERENCES messages(id)
+                );
+
+                -- Smart replies table
+                CREATE TABLE IF NOT EXISTS smart_replies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id BLOB NOT NULL,
+                    replies TEXT NOT NULL, -- JSON array
+                    confidence_scores TEXT NOT NULL, -- JSON array
+                    context_used TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(message_id) REFERENCES messages(id)
+                );
+
+                -- Indexes for better performance
+                CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_id);
+                CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_id);
+                CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+                CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+                CREATE INDEX IF NOT EXISTS idx_p2p_nodes_peer_id ON p2p_nodes(peer_id);
+                CREATE INDEX IF NOT EXISTS idx_mesh_connections_peer ON mesh_connections(from_peer_id, to_peer_id);
+            "#)?;
+
+            Ok(())
+        }
+
+        /// Save user to database
+        pub async fn save_user(&self, user: &User) -> Result<(), sqlx::Error> {
+            sqlx::query!(
+                r#"
+                INSERT OR REPLACE INTO users 
+                (id, username, display_name, public_key, created_at, last_seen, online_status, is_verified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+                user.id.as_bytes(),
+                user.username,
+                user.display_name,
+                user.public_key,
+                user.created_at.to_rfc3339(),
+                user.last_seen.to_rfc3339(),
+                format!("{:?}", user.online_status),
+                user.is_verified
+            )
+            .execute(&self.pool)
+            .await?;
+
+            Ok(())
+        }
+
+        /// Get user by ID
+        pub async fn get_user(&self, user_id: Uuid) -> Result<Option<User>, sqlx::Error> {
+            let row = sqlx::query!(
+                r#"
+                SELECT id, username, display_name, public_key, created_at, last_seen, online_status, is_verified
+                FROM users WHERE id = ?
+                "#,
+                user_id.as_bytes()
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+
+            if let Some(row) = row {
+                let user = User {
+                    id: Uuid::from_slice(&row.id).unwrap(),
+                    username: row.username,
+                    display_name: row.display_name,
+                    public_key: row.public_key,
+                    created_at: DateTime::parse_from_rfc3339(&row.created_at)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                    last_seen: DateTime::parse_from_rfc3339(&row.last_seen)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                    online_status: serde_json::from_str(&format!("\"{}\"", row.online_status))
+                        .unwrap_or(OnlineStatus::Offline),
+                    is_verified: row.is_verified,
+                };
+                Ok(Some(user))
+            } else {
+                Ok(None)
+            }
+        }
+
+        /// Get user by username
+        pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, sqlx::Error> {
+            let row = sqlx::query!(
+                r#"
+                SELECT id, username, display_name, public_key, created_at, last_seen, online_status, is_verified
+                FROM users WHERE username = ?
+                "#,
+                username
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+
+            if let Some(row) = row {
+                let user = User {
+                    id: Uuid::from_slice(&row.id).unwrap(),
+                    username: row.username,
+                    display_name: row.display_name,
+                    public_key: row.public_key,
+                    created_at: DateTime::parse_from_rfc3339(&row.created_at)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                    last_seen: DateTime::parse_from_rfc3339(&row.last_seen)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                    online_status: serde_json::from_str(&format!("\"{}\"", row.online_status))
+                        .unwrap_or(OnlineStatus::Offline),
+                    is_verified: row.is_verified,
+                };
+                Ok(Some(user))
+            } else {
+                Ok(None)
+            }
+        }
+
+        /// Save message to database
+        pub async fn save_message(&self, message: &Message) -> Result<(), sqlx::Error> {
+            sqlx::query!(
+                r#"
+                INSERT OR REPLACE INTO messages
+                (id, sender_id, recipient_id, channel_id, content, message_type, encryption_method, created_at, encrypted, mesh_path)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+                message.id.as_bytes(),
+                message.sender_id.as_bytes(),
+                message.recipient_id.map(|id| id.as_bytes()),
+                message.channel_id.map(|id| id.as_bytes()),
+                message.content,
+                format!("{:?}", message.message_type),
+                format!("{:?}", message.encryption_method),
+                message.created_at.to_rfc3339(),
+                message.encrypted,
+                message.mesh_path.as_ref().map(|p| p.join(","))
+            )
+            .execute(&self.pool)
+            .await?;
+
+            Ok(())
+        }
+
+        /// Get messages for a user (direct messages)
+        pub async fn get_direct_messages(&self, user_id: Uuid) -> Result<Vec<Message>, sqlx::Error> {
+            let rows = sqlx::query!(
+                r#"
+                SELECT id, sender_id, recipient_id, channel_id, content, message_type, encryption_method, created_at, encrypted, mesh_path
+                FROM messages 
+                WHERE recipient_id = ? OR sender_id = ?
+                ORDER BY created_at DESC
+                LIMIT 100
+                "#,
+                user_id.as_bytes(),
+                user_id.as_bytes()
+            )
+            .fetch_all(&self.pool)
+            .await?;
+
+            let mut messages = Vec::new();
+            for row in rows {
+                let message = Message {
+                    id: Uuid::from_slice(&row.id).unwrap(),
+                    sender_id: Uuid::from_slice(&row.sender_id).unwrap(),
+                    recipient_id: row.recipient_id.map(|id| Uuid::from_slice(&id).unwrap()),
+                    channel_id: row.channel_id.map(|id| Uuid::from_slice(&id).unwrap()),
+                    content: row.content,
+                    message_type: serde_json::from_str(&format!("\"{}\"", row.message_type))
+                        .unwrap_or(MessageType::Direct),
+                    encryption_method: serde_json::from_str(&format!("\"{}\"", row.encryption_method))
+                        .unwrap_or(EncryptionMethod::SignalProtocol),
+                    created_at: DateTime::parse_from_rfc3339(&row.created_at)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                    encrypted: row.encrypted,
+                    mesh_path: row.mesh_path.map(|p| p.split(',').map(|s| s.to_string()).collect()),
+                };
+                messages.push(message);
+            }
+
+            Ok(messages)
+        }
+
+        /// Save P2P node information
+        pub async fn save_p2p_node(&self, node: &NodeInfo) -> Result<(), sqlx::Error> {
+            sqlx::query!(
+                r#"
+                INSERT OR REPLACE INTO p2p_nodes
+                (id, peer_id, multiaddr, public_key, last_seen, is_relay, battery_level, is_mesh_node)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+                Uuid::new_v4().as_bytes(),
+                node.peer_id,
+                node.multiaddr,
+                node.public_key,
+                node.last_seen.to_rfc3339(),
+                node.is_relay,
+                node.battery_level,
+                node.is_mesh_node
+            )
+            .execute(&self.pool)
+            .await?;
+
+            Ok(())
+        }
+
+        /// Get all P2P nodes
+        pub async fn get_all_p2p_nodes(&self) -> Result<Vec<NodeInfo>, sqlx::Error> {
+            let rows = sqlx::query!(
+                r#"
+                SELECT id, peer_id, multiaddr, public_key, last_seen, is_relay, battery_level, is_mesh_node
+                FROM p2p_nodes
+                ORDER BY last_seen DESC
+                LIMIT 1000
+                "#
+            )
+            .fetch_all(&self.pool)
+            .await?;
+
+            let mut nodes = Vec::new();
+            for row in rows {
+                let node = NodeInfo {
+                    peer_id: row.peer_id,
+                    multiaddr: row.multiaddr,
+                    public_key: row.public_key,
+                    last_seen: DateTime::parse_from_rfc3339(&row.last_seen)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                    is_relay: row.is_relay,
+                    battery_level: row.battery_level,
+                    is_mesh_node: row.is_mesh_node,
+                };
+                nodes.push(node);
+            }
+
+            Ok(nodes)
+        }
+
+        /// Save encrypted message
+        pub async fn save_encrypted_message(&self, encrypted: &EncryptedMessage) -> Result<(), sqlx::Error> {
+            sqlx::query!(
+                r#"
+                INSERT OR REPLACE INTO encrypted_messages
+                (message_id, encrypted_content, key_id, iv, signature, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                "#,
+                encrypted.message_id.as_bytes(),
+                encrypted.encrypted_content,
+                encrypted.encryption_metadata.key_id,
+                encrypted.encryption_metadata.iv,
+                encrypted.signature,
+                encrypted.encryption_metadata.created_at.to_rfc3339()
+            )
+            .execute(&self.pool)
+            .await?;
+
+            Ok(())
+        }
+
+        /// Get encrypted message by ID
+        pub async fn get_encrypted_message(&self, message_id: Uuid) -> Result<Option<EncryptedMessage>, sqlx::Error> {
+            let row = sqlx::query!(
+                r#"
+                SELECT message_id, encrypted_content, key_id, iv, signature, created_at
+                FROM encrypted_messages WHERE message_id = ?
+                "#,
+                message_id.as_bytes()
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+
+            if let Some(row) = row {
+                let encrypted_message = EncryptedMessage {
+                    message_id: Uuid::from_slice(&row.message_id).unwrap(),
+                    encrypted_content: row.encrypted_content,
+                    encryption_metadata: EncryptionMetadata {
+                        method: EncryptionMethod::AES256GCM, // Simplified
+                        key_id: row.key_id,
+                        iv: row.iv,
+                        created_at: DateTime::parse_from_rfc3339(&row.created_at)
+                            .unwrap()
+                            .with_timezone(&Utc),
+                    },
+                    signature: row.signature,
+                };
+                Ok(Some(encrypted_message))
+            } else {
+                Ok(None)
+            }
+        }
+
+        /// Clean up old messages and nodes
+        pub async fn cleanup_old_data(&self) -> Result<(), sqlx::Error> {
+            // Delete messages older than 30 days
+            let thirty_days_ago = Utc::now() - chrono::Duration::days(30);
+            
+            sqlx::query!(
+                "DELETE FROM messages WHERE created_at < ?",
+                thirty_days_ago.to_rfc3339()
+            )
+            .execute(&self.pool)
+            .await?;
+
+            // Delete P2P nodes not seen for 7 days
+            let seven_days_ago = Utc::now() - chrono::Duration::days(7);
+            
+            sqlx::query!(
+                "DELETE FROM p2p_nodes WHERE last_seen < ?",
+                seven_days_ago.to_rfc3339()
+            )
+            .execute(&self.pool)
+            .await?;
+
+            Ok(())
+        }
+
+        /// Get database statistics
+        pub async fn get_stats(&self) -> Result<DatabaseStats, sqlx::Error> {
+            let (user_count, message_count, node_count) = sqlx::query!(
+                r#"
+                SELECT 
+                    (SELECT COUNT(*) FROM users) as user_count,
+                    (SELECT COUNT(*) FROM messages) as message_count,
+                    (SELECT COUNT(*) FROM p2p_nodes) as node_count
+                "#
+            )
+            .fetch_one(&self.pool)
+            .await?;
+
+            Ok(DatabaseStats {
+                user_count: user_count.unwrap_or(0),
+                message_count: message_count.unwrap_or(0),
+                node_count: node_count.unwrap_or(0),
+                database_size: self.get_database_size().await.unwrap_or(0),
+            })
+        }
+
+        /// Get database file size in bytes
+        async fn get_database_size(&self) -> Result<u64, sqlx::Error> {
+            let connection = self.connection.read().await;
+            
+            // Get database path
+            let db_path = connection.path();
+            if let Some(path) = db_path {
+                if let Ok(metadata) = std::fs::metadata(path) {
+                    return Ok(metadata.len());
+                }
+            }
+            
+            Ok(0)
+        }
+    }
+}
+
+/// Database statistics
+#[derive(Debug, Clone)]
+pub struct DatabaseStats {
+    pub user_count: i64,
+    pub message_count: i64,
+    pub node_count: i64,
+    pub database_size: u64,
+}
+
+/// Database error type
+#[derive(Debug, thiserror::Error)]
+pub enum DatabaseError {
+    #[error("Connection failed")]
+    ConnectionFailed,
+    #[error("Query failed")]
+    QueryFailed,
+    #[error("Migration failed")]
+    MigrationFailed,
+    #[error("Constraint violation")]
+    ConstraintViolation,
+}
+
+impl From<sqlx::Error> for DatabaseError {
+    fn from(_: sqlx::Error) -> Self {
+        DatabaseError::QueryFailed
+    }
+}
+
+impl From<rusqlite::Error> for DatabaseError {
+    fn from(_: rusqlite::Error) -> Self {
+        DatabaseError::ConnectionFailed
+    }
+}
+
+==================================================
+FILE: src/models.rs
+==================================================
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use chrono::{DateTime, Utc};
+
+/// Core message structure
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub id: Uuid,
+    pub sender_id: Uuid,
+    pub recipient_id: Option<Uuid>,
+    pub channel_id: Option<Uuid>,
+    pub content: String,
+    pub message_type: MessageType,
+    pub encryption_method: EncryptionMethod,
+    pub created_at: DateTime<Utc>,
+    pub encrypted: bool,
+    pub mesh_path: Option<Vec<String>>,
+}
+
+impl Message {
+    pub fn new(
+        sender_id: Uuid,
+        content: String,
+        message_type: MessageType,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            sender_id,
+            recipient_id: None,
+            channel_id: None,
+            content,
+            message_type,
+            encryption_method: EncryptionMethod::SignalProtocol,
+            created_at: Utc::now(),
+            encrypted: false,
+            mesh_path: None,
+        }
+    }
+
+    pub fn to_direct_message(
+        sender_id: Uuid,
+        recipient_id: Uuid,
+        content: String,
+    ) -> Self {
+        let mut message = Message::new(sender_id, content, MessageType::Direct);
+        message.recipient_id = Some(recipient_id);
+        message
+    }
+
+    pub fn to_channel_message(
+        sender_id: Uuid,
+        channel_id: Uuid,
+        content: String,
+    ) -> Self {
+        let mut message = Message::new(sender_id, content, MessageType::Channel);
+        message.channel_id = Some(channel_id);
+        message
+    }
+}
+
+/// User structure
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub public_key: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub online_status: OnlineStatus,
+    pub is_verified: bool,
+}
+
+impl User {
+    pub fn new(username: String, display_name: String, public_key: Vec<u8>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            username,
+            display_name,
+            public_key,
+            created_at: Utc::now(),
+            last_seen: Utc::now(),
+            online_status: OnlineStatus::Offline,
+            is_verified: false,
+        }
+    }
+}
+
+/// Channel structure
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub created_by: Uuid,
+    pub is_public: bool,
+    pub created_at: DateTime<Utc>,
+    pub member_count: u64,
+}
+
+/// P2P Node information
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub peer_id: String,
+    pub multiaddr: String,
+    pub public_key: Vec<u8>,
+    pub last_seen: DateTime<Utc>,
+    pub is_relay: bool,
+    pub battery_level: Option<u8>,
+    pub is_mesh_node: bool,
+}
+
+/// Mesh network topology
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshTopology {
+    pub nodes: Vec<NodeInfo>,
+    pub connections: Vec<MeshConnection>,
+    pub last_updated: DateTime<Utc>,
+}
+
+/// Mesh network connection
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshConnection {
+    pub from_peer_id: String,
+    pub to_peer_id: String,
+    pub connection_type: ConnectionType,
+    pub signal_strength: u8,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Message routing path
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshPath {
+    pub path: Vec<String>, // Sequence of peer IDs
+    pub total_hops: u8,
+    pub estimated_delay_ms: u64,
+}
+
+/// Enums
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MessageType {
+    Direct,
+    Channel,
+    System,
+    Emergency,
+    File,
+    Voice,
+    Image,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum EncryptionMethod {
+    SignalProtocol,
+    AES256GCM,
+    ChaCha20Poly1305,
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum OnlineStatus {
+    Online,
+    Away,
+    Busy,
+    Offline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ConnectionType {
+    Bluetooth,
+    WiFiDirect,
+    Internet,
+    LoRa,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MeshMessageType {
+    Discovery,
+    Join,
+    Leave,
+    Heartbeat,
+    Data,
+    Routing,
+}
+
+// API Request/Response structures
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ApiResponse<T> {
+    pub success: bool,
+    pub data: Option<T>,
+    pub error: Option<String>,
+    pub message: Option<String>,
+}
+
+impl<T> ApiResponse<T> {
+    pub fn success(data: T) -> Self {
+        Self {
+            success: true,
+            data: Some(data),
+            error: None,
+            message: None,
+        }
+    }
+
+    pub fn error(error: String) -> Self {
+        Self {
+            success: false,
+            data: None,
+            error: Some(error),
+            message: None,
+        }
+    }
+
+    pub fn with_message(success: bool, message: String) -> Self {
+        Self {
+            success,
+            data: None,
+            error: None,
+            message: Some(message),
+        }
+    }
+}
+
+// WebSocket message types
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum WebSocketMessage {
+    #[serde(rename = "message")]
+    Message {
+        id: Uuid,
+        sender_id: Uuid,
+        content: String,
+        message_type: MessageType,
+    },
+    #[serde(rename = "presence")]
+    Presence {
+        user_id: Uuid,
+        status: OnlineStatus,
+    },
+    #[serde(rename = "typing")]
+    Typing {
+        user_id: Uuid,
+        channel_id: Option<Uuid>,
+        is_typing: bool,
+    },
+    #[serde(rename = "connect")]
+    Connect { user_id: Uuid },
+    #[serde(rename = "disconnect")]
+    Disconnect { user_id: Uuid },
+}
+
+// Crypto-related structures
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedMessage {
+    pub message_id: Uuid,
+    pub encrypted_content: Vec<u8>,
+    pub encryption_metadata: EncryptionMetadata,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptionMetadata {
+    pub method: EncryptionMethod,
+    pub key_id: String,
+    pub iv: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+}
+
+// AI-related structures
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageAnalysis {
+    pub message_id: Uuid,
+    pub sentiment_score: f64,
+    pub spam_probability: f64,
+    pub language_detected: String,
+    pub has_threats: bool,
+    pub compressed: bool,
+    pub compression_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartReply {
+    pub message_id: Uuid,
+    pub replies: Vec<String>,
+    pub confidence_scores: Vec<f64>,
+    pub context_used: String,
+}
+
+==================================================
+FILE: src/crypto.rs
+==================================================
+use ring::digest;
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{Aead, NewAead, OsRng};
+use chacha20poly1305::ChaCha20Poly1305;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use base64::{Engine as _, engine::general_purpose};
+use prost::{Message, encode};
+use prost_types::Any;
+use prost_types::Timestamp;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::models::*;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Cryptographic service for handling encryption and decryption
+pub struct CryptoService {
+    master_key: Vec<u8>,
+}
+
+impl CryptoService {
+    /// Create new crypto service with derived master key
+    pub fn new(master_key: &[u8]) -> Self {
+        let derived_key = Self::derive_key(master_key, b"secure_messaging_v1");
+        Self {
+            master_key: derived_key,
+        }
+    }
+
+    /// Derive a key from master key using HKDF-like derivation
+    fn derive_key(master_key: &[u8], salt: &[u8]) -> Vec<u8> {
+        let digest = digest::digest(&digest::SHA256, &[master_key, salt].concat());
+        digest.as_ref().to_vec()
+    }
+
+    /// Encrypt message using AES-256-GCM
+    pub fn encrypt_message(&self, message: &Message) -> Result<EncryptedMessage, CryptoError> {
+        let message_data = prost::Message::encode_to_vec(message);
+        
+        // Generate random key and IV
+        let key = Key::from_slice(&self.derive_key(&self.master_key, b"message_key"));
+        let iv = Nonce::from_slice(&ring::rand::generate(&OsRng).unwrap().as_ref());
+        
+        // Encrypt
+        let cipher = Aes256Gcm::new(key);
+        let encrypted_content = cipher.encrypt(iv, message_data.as_ref())
+            .map_err(|_| CryptoError::EncryptionFailed)?;
+        
+        let encryption_metadata = EncryptionMetadata {
+            method: EncryptionMethod::AES256GCM,
+            key_id: general_purpose::STANDARD.encode(&self.master_key[0..16]),
+            iv: iv.as_slice().to_vec(),
+            created_at: chrono::Utc::now(),
+        };
+        
+        // Create signature (simplified - in real implementation use proper signing)
+        let mut mac = HmacSha256::new_from_slice(&self.master_key).unwrap();
+        mac.update(&encrypted_content);
+        let signature = mac.finalize().into_bytes().to_vec();
+        
+        Ok(EncryptedMessage {
+            message_id: message.id,
+            encrypted_content,
+            encryption_metadata,
+            signature,
+        })
+    }
+
+    /// Decrypt message using AES-256-GCM
+    pub fn decrypt_message(&self, encrypted: &EncryptedMessage) -> Result<Message, CryptoError> {
+        let key = Key::from_slice(&self.derive_key(&self.master_key, b"message_key"));
+        let iv = Nonce::from_slice(&encrypted.encryption_metadata.iv.as_slice());
+        
+        // Decrypt
+        let cipher = Aes256Gcm::new(key);
+        let message_data = cipher.decrypt(iv, encrypted.encrypted_content.as_ref())
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        
+        // Verify signature
+        let mut mac = HmacSha256::new_from_slice(&self.master_key).unwrap();
+        mac.update(&encrypted.encrypted_content);
+        let expected_signature = mac.finalize().into_bytes().to_vec();
+        
+        if expected_signature != encrypted.signature {
+            return Err(CryptoError::SignatureVerificationFailed);
+        }
+        
+        // Parse message
+        Message::decode(message_data.as_ref())
+            .map_err(|_| CryptoError::MessageDecodeFailed)
+    }
+
+    /// Generate key pair for Signal Protocol (simplified)
+    pub fn generate_keypair() -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        let mut private_key = vec![0u8; 32];
+        let mut public_key = vec![0u8; 32];
+        
+        ring::rand::generate(&OsRng).unwrap().fill(&mut private_key);
+        
+        // Simplified key derivation - in real implementation use proper ECC
+        public_key.copy_from_slice(&ring::rand::generate(&OsRng).unwrap().as_ref()[0..32]);
+        
+        Ok((private_key, public_key))
+    }
+
+    /// Derive shared secret (simplified ECDH)
+    pub fn derive_shared_secret(&self, private_key: &[u8], public_key: &[u8]) -> Vec<u8> {
+        let mut shared = vec![0u8; 32];
+        
+        // Simplified - in real implementation use proper elliptic curve cryptography
+        for i in 0..32.min(public_key.len()) {
+            shared[i] = private_key[i] ^ public_key[i];
+        }
+        
+        digest::digest(&digest::SHA256, &shared).as_ref().to_vec()
+    }
+
+    /// Hash password using Argon2 (simplified version using SHA256)
+    pub fn hash_password(password: &[u8], salt: &[u8]) -> Vec<u8> {
+        let combined = [password, salt].concat();
+        digest::digest(&digest::SHA256, &combined).as_ref().to_vec()
+    }
+
+    /// Generate secure random bytes
+    pub fn generate_random_bytes(length: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; length];
+        ring::rand::generate(&OsRng).unwrap().fill(&mut bytes);
+        bytes
+    }
+
+    /// Encrypt with ChaCha20Poly1305 (alternative method)
+    pub fn encrypt_message_chacha(&self, message: &Message) -> Result<EncryptedMessage, CryptoError> {
+        let message_data = prost::Message::encode_to_vec(message);
+        
+        let key = chacha20poly1305::Key::from_slice(&self.derive_key(&self.master_key, b"chacha_key"));
+        let nonce = chacha20poly1305::Nonce::from_slice(&self.generate_random_bytes(12));
+        
+        let cipher = ChaCha20Poly1305::new(key);
+        let encrypted_content = cipher.encrypt(nonce, message_data.as_ref())
+            .map_err(|_| CryptoError::EncryptionFailed)?;
+        
+        let encryption_metadata = EncryptionMetadata {
+            method: EncryptionMethod::ChaCha20Poly1305,
+            key_id: general_purpose::STANDARD.encode(&self.master_key[0..16]),
+            iv: nonce.as_slice().to_vec(),
+            created_at: chrono::Utc::now(),
+        };
+        
+        Ok(EncryptedMessage {
+            message_id: message.id,
+            encrypted_content,
+            encryption_metadata,
+            signature: vec![], // Simplified
+        })
+    }
+
+    /// Compress message data before encryption
+    pub fn compress_message_data(data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        // Simple run-length encoding for demo - use proper compression in production
+        let mut compressed = Vec::new();
+        let mut i = 0;
+        
+        while i < data.len() {
+            let current = data[i];
+            let mut count = 1;
+            
+            while i + count < data.len() && data[i + count] == current && count < 255 {
+                count += 1;
+            }
+            
+            compressed.push(count);
+            compressed.push(current);
+            i += count;
+        }
+        
+        Ok(compressed)
+    }
+
+    /// Decompress message data after decryption
+    pub fn decompress_message_data(compressed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut decompressed = Vec::new();
+        let mut i = 0;
+        
+        while i < compressed.len() {
+            let count = compressed[i] as usize;
+            let byte = compressed[i + 1];
+            
+            for _ in 0..count {
+                decompressed.push(byte);
+            }
+            
+            i += 2;
+        }
+        
+        Ok(decompressed)
+    }
+}
+
+/// Custom error type for cryptographic operations
+#[derive(Debug, thiserror::Error)]
+pub enum CryptoError {
+    #[error("Encryption failed")]
+    EncryptionFailed,
+    #[error("Decryption failed")]
+    DecryptionFailed,
+    #[error("Signature verification failed")]
+    SignatureVerificationFailed,
+    #[error("Message decode failed")]
+    MessageDecodeFailed,
+    #[error("Invalid key")]
+    InvalidKey,
+    #[error("Random number generation failed")]
+    RandomGenerationFailed,
+}
+
+impl From<ring::error::Unspecified> for CryptoError {
+    fn from(_: ring::error::Unspecified) -> Self {
+        CryptoError::RandomGenerationFailed
+    }
+}
+
+impl From<prost::DecodeError> for CryptoError {
+    fn from(_: prost::DecodeError) -> Self {
+        CryptoError::MessageDecodeFailed
+    }
+}
+
+impl From<prost::EncodeError> for CryptoError {
+    fn from(_: prost::EncodeError) -> Self {
+        CryptoError::EncryptionFailed
+    }
+}
+
+/// Signal Protocol message structure (simplified)
+#[derive(Debug, Clone, Message)]
+#[pb(type_url = "SignalMessage")]
+pub struct SignalMessage {
+    #[pb(name = "version")]
+    pub version: u8,
+    #[pb(name = "message")]
+    pub message: Vec<u8>,
+    #[pb(name = "signature")]
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Message)]
+#[pb(type_url = "SignalKeyExchange")]
+pub struct SignalKeyExchange {
+    #[pb(name = "public_key")]
+    pub public_key: Vec<u8>,
+    #[pb(name = "ephemeral_key")]
+    pub ephemeral_key: Vec<u8>,
+    #[pb(name = "timestamp")]
+    pub timestamp: Timestamp,
+}
+
+==================================================
+FILE: src/mesh.rs
+==================================================
+use libp2p::{
+    core::transport::OrTransport,
+    dns::DnsConfig,
+    tcp::TcpConfig,
+    noise::NoiseConfig,
+    websocket::WsConfig,
+    PeerId, Transport, Multiaddr, PeerEvent,
+    Swarm, NetworkBehaviour, identify::IdentifyConfig, identify::IdentifyEvent,
+    ping::{Ping, PingConfig, PingEvent},
+    kad::{Kademlia, KademliaConfig, KademliaEvent, QueryResult, Record},
+    pubsub::{self, MessageId, Topic, TopicHash},
+    gossipsub::{self, GossipSub, GossipSubEvent, IdentTopic},
+};
+use futures::StreamExt;
+use tokio::sync::mpsc;
+use tracing::{info, warn, debug};
+use uuid::Uuid;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::models::*;
+use crate::crypto::CryptoService;
+
+pub mod p2p {
+    use super::*;
+    use libp2p::gossipsub::Gossipsub;
+
+    /// Initialize and start the P2P networking layer
+    pub async fn start_p2p_node() -> Result<String, Box<dyn std::error::Error>> {
+        let peer_id = PeerId::random();
+        info!("Starting P2P node with peer ID: {}", peer_id);
+
+        // Create transport (TCP + WebSocket)
+        let tcp = TcpConfig::new();
+        let dns = DnsConfig::system(tcp).await?;
+        let ws_transport = WsConfig::new(dns.clone());
+        let noise_keys = NoiseConfig::new_noise_keypair().await?;
+        
+        // Build transport with noise encryption
+        let transport = OrTransport::new(ws_transport, noise_keys)
+            .upgrade(libp2p::core::upgrade::Version::V1)
+            .authenticate(noise_keys)
+            .multiplex(libp2p::core::muxing::StreamMuxerBox::new(
+                libp2p::core::muxing::Yamux2Config::default(),
+            ));
+
+        // Create network behavior
+        let mut swarm = Swarm::new(
+            transport,
+            MessagingBehaviour::new(peer_id),
+            peer_id,
+        );
+
+        // Listen on multiple interfaces
+        let listen_addr: Multiaddr = "/ip4/0.0.0.0/tcp/0".parse().unwrap();
+        Swarm::listen_on(&mut swarm, listen_addr)?;
+        
+        let ws_listen_addr: Multiaddr = "127.0.0.1:9000".parse().unwrap();
+        Swarm::listen_on(&mut swarm, ws_listen_addr)?;
+
+        // Initialize message topics
+        let message_topic = IdentTopic::new("secure-messaging");
+        let discovery_topic = IdentTopic::new("mesh-discovery");
+        let heartbeat_topic = IdentTopic::new("mesh-heartbeat");
+        
+        swarm.behaviour_mut().gossipsub.subscribe(&message_topic)?;
+        swarm.behaviour_mut().gossipsub.subscribe(&discovery_topic)?;
+        swarm.behaviour_mut().gossipsub.subscribe(&heartbeat_topic)?;
+
+        // Spawn the P2P task
+        tokio::spawn(async move {
+            loop {
+                match swarm.next().await {
+                    Some(event) => {
+                        match event {
+                            SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(event)) => {
+                                handle_gossipsub_event(event).await;
+                            }
+                            SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
+                                handle_identify_event(event);
+                            }
+                            SwarmEvent::Behaviour(BehaviourEvent::Kademlia(event)) => {
+                                handle_kademlia_event(event);
+                            }
+                            SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => {
+                                handle_ping_event(event);
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => break,
+                }
+            }
+        });
+
+        Ok(peer_id.to_base58())
+    }
+
+    async fn handle_gossipsub_event(event: GossipSubEvent) {
+        match event {
+            GossipsubEvent::Message { message, .. } => {
+                if let Ok(web_socket_msg) = serde_json::from_slice::<WebSocketMessage>(&message.data) {
+                    debug!("Received message via gossipsub: {:?}", web_socket_msg);
+                    // Process the message according to its type
+                }
+            }
+            GossipsubEvent::Subscribed { topic, .. } => {
+                info!("Subscribed to topic: {}", topic);
+            }
+            GossipsubEvent::Unsubscribed { topic, .. } => {
+                info!("Unsubscribed from topic: {}", topic);
+            }
+            GossipsubEvent::GossipsubNotSupported { peer_id } => {
+                warn!("Peer {} doesn't support gossipsub", peer_id);
+            }
+        }
+    }
+
+    fn handle_identify_event(event: IdentifyEvent) {
+        info!("Received identify event: {:?}", event);
+    }
+
+    fn handle_kademlia_event(event: KademliaEvent) {
+        info!("Received Kademlia event: {:?}", event);
+    }
+
+    fn handle_ping_event(event: PingEvent) {
+        debug!("Received ping event: {:?}", event);
+    }
+}
+
+/// Network behavior for P2P messaging
+#[derive(NetworkBehaviour)]
+#[behaviour(out_event = "BehaviourEvent")]
+pub struct MessagingBehaviour {
+    pub gossipsub: GossipSub,
+    pub identify: libp2p::identify::Behaviour,
+    pub kademlia: Kademlia,
+    pub ping: Ping,
+    pub peer_id: PeerId,
+    pub mesh_topology: MeshTopology,
+    pub message_handlers: HashMap<PeerId, mpsc::UnboundedSender<WebSocketMessage>>,
+}
+
+impl MessagingBehaviour {
+    pub fn new(peer_id: PeerId) -> Self {
+        let gossipsub_config = gossipsub::ConfigBuilder::new()
+            .heartbeat_interval(Duration::from_secs(10))
+            .duplicates(Duration::from_secs(10))
+            .mesh_announcement(5)
+            .mesh_low(3)
+            .mesh_high(5)
+            .mesh_n(3)
+            .publish_sign_delay(Duration::from_millis(500))
+            .build()
+            .expect("Valid Gossipsub config");
+
+        let gossipsub = GossipSub::new(gossipsub_config);
+        
+        let kademlia_config = KademliaConfig::default();
+        let kademlia = Kademlia::new(peer_id, kademlia_config);
+        
+        let ping_config = PingConfig::new()
+            .with_timeout(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(60));
+
+        let identify_config = IdentifyConfig::new("/secure-messaging/1.0.0".to_string(), peer_id);
+        let identify = libp2p::identify::Behaviour::new(identify_config);
+
+        Self {
+            gossipsub,
+            identify,
+            kademlia,
+            ping: Ping::new(ping_config),
+            peer_id,
+            mesh_topology: MeshTopology {
+                nodes: vec![],
+                connections: vec![],
+                last_updated: chrono::Utc::now(),
+            },
+            message_handlers: HashMap::new(),
+        }
+    }
+
+    /// Send a message through the P2P network
+    pub async fn send_message(&mut self, message: &WebSocketMessage, topic: &IdentTopic) -> Result<(), P2PError> {
+        let message_data = serde_json::to_vec(message)
+            .map_err(|_| P2PError::SerializationFailed)?;
+        
+        self.gossipsub
+            .publish(topic.clone(), message_data)
+            .map_err(|_| P2PError::PublishFailed)?;
+        
+        Ok(())
+    }
+
+    /// Discover peers in the mesh network
+    pub async fn discover_peers(&mut self) -> Result<Vec<PeerId>, P2PError> {
+        // Add bootstrap nodes (these would be configurable)
+        let bootstrap_nodes = vec![
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(), // Local discovery
+        ];
+        
+        for addr in bootstrap_nodes {
+            self.kademlia.add_address(&PeerId::random(), addr);
+        }
+        
+        Ok(vec![])
+    }
+
+    /// Join a mesh network
+    pub async fn join_mesh_network(&mut self) -> Result<(), P2PError> {
+        // Send discovery message
+        let discovery_msg = WebSocketMessage::Connect {
+            user_id: Uuid::new_v4(),
+        };
+        
+        self.send_message(&discovery_msg, &IdentTopic::new("mesh-discovery")).await?;
+        Ok(())
+    }
+
+    /// Get mesh network topology
+    pub fn get_mesh_topology(&self) -> &MeshTopology {
+        &self.mesh_topology
+    }
+
+    /// Add message handler for a specific peer
+    pub fn add_message_handler(&mut self, peer_id: PeerId, handler: mpsc::UnboundedSender<WebSocketMessage>) {
+        self.message_handlers.insert(peer_id, handler);
+    }
+}
+
+#[derive(Debug)]
+pub enum BehaviourEvent {
+    Gossipsub(GossipSubEvent),
+    Identify(IdentifyEvent),
+    Kademlia(KademliaEvent),
+    Ping(PingEvent),
+}
+
+impl From<GossipSubEvent> for BehaviourEvent {
+    fn from(event: GossipSubEvent) -> Self {
+        BehaviourEvent::Gossipsub(event)
+    }
+}
+
+impl From<IdentifyEvent> for BehaviourEvent {
+    fn from(event: IdentifyEvent) -> Self {
+        BehaviourEvent::Identify(event)
+    }
+}
+
+impl From<KademliaEvent> for BehaviourEvent {
+    fn from(event: KademliaEvent) -> Self {
+        BehaviourEvent::Kademlia(event)
+    }
+}
+
+impl From<PingEvent> for BehaviourEvent {
+    fn from(event: PingEvent) -> Self {
+        BehaviourEvent::Ping(event)
+    }
+}
+
+/// Bluetooth mesh implementation (simplified)
+pub struct BluetoothMesh {
+    peer_connections: HashMap<PeerId, Instant>,
+    discovery_interval: tokio::time::Interval,
+}
+
+impl BluetoothMesh {
+    pub fn new() -> Self {
+        Self {
+            peer_connections: HashMap::new(),
+            discovery_interval: tokio::time::interval(Duration::from_secs(30)),
+        }
+    }
+
+    pub async fn scan_for_peers(&mut self) -> Result<Vec<PeerId>, P2PError> {
+        // Simulate Bluetooth scanning
+        info!("Scanning for Bluetooth mesh peers...");
+        
+        // In a real implementation, this would use the bluetooth crate
+        // to scan for nearby devices running the same app
+        
+        let discovered_peers = vec![
+            PeerId::random(),
+            PeerId::random(),
+        ];
+        
+        for peer in &discovered_peers {
+            self.peer_connections.insert(*peer, Instant::now());
+        }
+        
+        Ok(discovered_peers)
+    }
+
+    pub async fn start_mesh_discovery(&mut self) -> Result<(), P2PError> {
+        tokio::spawn(async move {
+            loop {
+                // Simulate periodic mesh discovery
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                
+                info!("Mesh discovery: {} active peers", self.peer_connections.len());
+                
+                // Clean up stale connections
+                let now = Instant::now();
+                self.peer_connections.retain(|_, last_seen| {
+                    now.duration_since(*last_seen) < Duration::from_secs(300) // 5 minutes
+                });
+            }
+        });
+        
+        Ok(())
+    }
+}
+
+/// P2P specific errors
+#[derive(Debug, thiserror::Error)]
+pub enum P2PError {
+    #[error("Connection failed")]
+    ConnectionFailed,
+    #[error("Message publish failed")]
+    PublishFailed,
+    #[error("Serialization failed")]
+    SerializationFailed,
+    #[error("Discovery failed")]
+    DiscoveryFailed,
+    #[error("Invalid peer")]
+    InvalidPeer,
+    #[error("Protocol error")]
+    ProtocolError,
+}
+
+/// Message routing service
+pub struct MessageRouter {
+    route_cache: HashMap<Uuid, MeshPath>,
+    crypto_service: CryptoService,
+}
+
+impl MessageRouter {
+    pub fn new(crypto_service: CryptoService) -> Self {
+        Self {
+            route_cache: HashMap::new(),
+            crypto_service,
+        }
+    }
+
+    /// Find optimal route for a message
+    pub fn find_optimal_route(&self, target_peer: PeerId, available_peers: &[PeerId]) -> Option<MeshPath> {
+        // Simple routing algorithm - in production use more sophisticated routing
+        let path = available_peers.to_vec();
+        
+        Some(MeshPath {
+            path: path.iter().map(|p| p.to_base58()).collect(),
+            total_hops: path.len() as u8,
+            estimated_delay_ms: (path.len() * 50) as u64, // 50ms per hop
+        })
+    }
+
+    /// Cache a routing path
+    pub fn cache_route(&mut self, target_peer_id: PeerId, path: MeshPath) {
+        // In a real implementation, you'd use a proper key
+        self.route_cache.insert(Uuid::new_v4(), path);
+    }
+}
+
+/// Network monitoring service
+pub struct NetworkMonitor {
+    last_heartbeat: HashMap<PeerId, Instant>,
+}
+
+impl NetworkMonitor {
+    pub fn new() -> Self {
+        Self {
+            last_heartbeat: HashMap::new(),
+        }
+    }
+
+    /// Record heartbeat from a peer
+    pub fn record_heartbeat(&mut self, peer_id: PeerId) {
+        self.last_heartbeat.insert(peer_id, Instant::now());
+    }
+
+    /// Get network health metrics
+    pub fn get_network_health(&self) -> NetworkHealth {
+        let now = Instant::now();
+        let active_peers = self.last_heartbeat.iter()
+            .filter(|(_, last_seen)| {
+                now.duration_since(**last_seen) < Duration::from_secs(60)
+            })
+            .count();
+
+        NetworkHealth {
+            active_peers,
+            total_known_peers: self.last_heartbeat.len(),
+            network_health_score: if self.last_heartbeat.is_empty() {
+                0.0
+            } else {
+                active_peers as f64 / self.last_heartbeat.len() as f64
+            },
+        }
+    }
+}
+
+/// Network health metrics
+#[derive(Debug, Clone)]
+pub struct NetworkHealth {
+    pub active_peers: usize,
+    pub total_known_peers: usize,
+    pub network_health_score: f64,
+}

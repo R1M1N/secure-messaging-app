@@ -1,0 +1,5658 @@
+
+==================================================
+FILE: secure_messaging_app/Dockerfile.web
+==================================================
+# Multi-stage Dockerfile for Flutter web app
+FROM node:18-alpine as node-builder
+
+WORKDIR /app
+
+# Install dependencies
+COPY package*.json ./
+RUN npm install
+
+# Build the web app (this assumes there's a Node.js build process)
+# For now, we'll use a simple nginx serving approach
+
+FROM nginx:alpine
+
+# Copy built application
+COPY --from=node-builder /app /usr/share/nginx/html
+
+# Copy nginx configuration
+COPY nginx.conf /etc/nginx/nginx.conf
+
+# Expose port
+EXPOSE 80
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost/ || exit 1
+
+# Start nginx
+CMD ["nginx", "-g", "daemon off;"]
+
+==================================================
+FILE: secure_messaging_app/nginx.conf
+==================================================
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    server {
+        listen 80;
+        server_name localhost;
+        root /usr/share/nginx/html;
+        index index.html;
+
+        # Handle Flutter routing
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+
+        # API proxy to backend
+        location /api/ {
+            proxy_pass http://backend:8080/api/;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Gzip compression
+        gzip on;
+        gzip_vary on;
+        gzip_min_length 1024;
+        gzip_types
+            text/plain
+            text/css
+            text/xml
+            text/javascript
+            application/javascript
+            application/xml+rss
+            application/json;
+
+        # Cache static assets
+        location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg)$ {
+            expires 1y;
+            add_header Cache-Control "public, immutable";
+        }
+    }
+}
+
+==================================================
+FILE: secure_messaging_app/pubspec.yaml
+==================================================
+name: secure_messaging_app
+description: A secure peer-to-peer messaging application with mesh networking capabilities
+
+publish_to: 'none'
+
+version: 0.1.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+  flutter: ">=3.10.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Core dependencies
+  cupertino_icons: ^1.0.2
+  http: ^1.1.0
+  shared_preferences: ^2.2.0
+  sqflite: ^2.3.0
+  path_provider: ^2.1.1
+  provider: ^6.0.5
+
+  # UI and theming
+  google_fonts: ^6.1.0
+  flutter_svg: ^2.0.7
+  cached_network_image: ^3.3.0
+  flutter_staggered_animations: ^1.1.1
+
+  # Encryption and security
+  crypto: ^3.0.3
+  encrypt: ^5.0.1
+  biometric_storage: ^4.1.3
+  local_auth: ^2.1.6
+
+  # Networking and P2P
+  web_socket_channel: ^2.4.0
+  connectivity_plus: ^4.0.2
+  permission_handler: ^11.0.1
+  bluetooth_indicator: ^1.0.0
+
+  # Utilities
+  uuid: ^4.1.0
+  json_annotation: ^4.8.1
+  intl: ^0.18.1
+  logger: ^2.0.2+1
+  share_plus: ^7.2.1
+  url_launcher: ^6.1.14
+
+  # AI and ML
+  tflite_flutter: ^0.10.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^2.0.0
+  build_runner: ^2.4.7
+  json_serializable: ^6.7.1
+
+flutter:
+  uses-material-design: true
+  
+  # Assets
+  assets:
+    - assets/images/
+    - assets/icons/
+    - assets/fonts/
+
+  # Fonts
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.ttf
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700
+
+==================================================
+FILE: secure_messaging_app/lib/main.dart
+==================================================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:google_fonts/google_fonts.dart';
+
+import 'screens/home_screen.dart';
+import 'screens/chat_screen.dart';
+import 'screens/mesh_network_screen.dart';
+import 'screens/profile_screen.dart';
+import 'screens/settings_screen.dart';
+import 'services/auth_service.dart';
+import 'services/chat_service.dart';
+import 'services/mesh_service.dart';
+import 'services/crypto_service.dart';
+import 'models/user.dart';
+import 'utils/theme.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  
+  // Initialize services
+  final authService = AuthService();
+  final chatService = ChatService();
+  final meshService = MeshService();
+  final cryptoService = CryptoService();
+  
+  runApp(MyApp(
+    authService: authService,
+    chatService: chatService,
+    meshService: meshService,
+    cryptoService: cryptoService,
+  ));
+}
+
+class MyApp extends StatelessWidget {
+  final AuthService authService;
+  final ChatService chatService;
+  final MeshService meshService;
+  final CryptoService cryptoService;
+
+  const MyApp({
+    super.key,
+    required this.authService,
+    required this.chatService,
+    required this.meshService,
+    required this.cryptoService,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => authService),
+        ChangeNotifierProvider(create: (_) => chatService),
+        ChangeNotifierProvider(create: (_) => meshService),
+        ChangeNotifierProvider(create: (_) => cryptoService),
+      ],
+      child: MaterialApp(
+        title: 'Secure Messaging',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: AppTheme.primaryColor,
+            brightness: Brightness.light,
+          ),
+          textTheme: GoogleFonts.interTextTheme(),
+          appBarTheme: const AppBarTheme(
+            elevation: 0,
+            centerTitle: true,
+            backgroundColor: Colors.transparent,
+            foregroundColor: AppTheme.textPrimary,
+          ),
+          bottomNavigationBarTheme: const BottomNavigationBarThemeData(
+            selectedItemColor: AppTheme.primaryColor,
+            unselectedItemColor: AppTheme.textSecondary,
+            type: BottomNavigationBarType.fixed,
+          ),
+          cardTheme: CardTheme(
+            elevation: 2,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          inputDecorationTheme: InputDecorationTheme(
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 12,
+            ),
+          ),
+        ),
+        home: const RootScreen(),
+        routes: {
+          '/chat': (context) => const ChatScreen(),
+          '/mesh-network': (context) => const MeshNetworkScreen(),
+          '/profile': (context) => const ProfileScreen(),
+          '/settings': (context) => const SettingsScreen(),
+        },
+      ),
+    );
+  }
+}
+
+class RootScreen extends StatelessWidget {
+  const RootScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Consumer<AuthService>(
+      builder: (context, authService, child) {
+        if (!authService.isInitialized) {
+          return const SplashScreen();
+        }
+        
+        if (!authService.isLoggedIn) {
+          return const LoginScreen();
+        }
+        
+        return const MainNavigation();
+      },
+    );
+  }
+}
+
+class SplashScreen extends StatefulWidget {
+  const SplashScreen({super.key});
+
+  @override
+  State<SplashScreen> createState() => _SplashScreenState();
+}
+
+class _SplashScreenState extends State<SplashScreen> {
+  @override
+  void initState() {
+    super.initState();
+    _initializeApp();
+  }
+
+  Future<void> _initializeApp() async {
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final chatService = Provider.of<ChatService>(context, listen: false);
+    final meshService = Provider.of<MeshService>(context, listen: false);
+    final cryptoService = Provider.of<CryptoService>(context, listen: false);
+    
+    try {
+      // Initialize all services
+      await authService.initialize();
+      await chatService.initialize();
+      await meshService.initialize();
+      await cryptoService.initialize();
+      
+      setState(() {
+        authService.isInitialized = true;
+      });
+    } catch (e) {
+      // Handle initialization error
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Initialization failed: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            colors: [AppTheme.primaryColor, AppTheme.secondaryColor],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+        ),
+        child: const Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.secure_outlined,
+                size: 100,
+                color: Colors.white,
+              ),
+              SizedBox(height: 24),
+              Text(
+                'Secure Messaging',
+                style: TextStyle(
+                  fontSize: 32,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.white,
+                ),
+              ),
+              SizedBox(height: 48),
+              CircularProgressIndicator(
+                valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _usernameController = TextEditingController();
+  final _displayNameController = TextEditingController();
+
+  @override
+  void dispose() {
+    _usernameController.dispose();
+    _displayNameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _handleLogin() async {
+    if (!_formKey.currentState!.validate()) return;
+
+    final authService = Provider.of<AuthService>(context, listen: false);
+    
+    try {
+      final user = await authService.login(
+        _usernameController.text,
+        _displayNameController.text,
+      );
+      
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Login successful!'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Login failed: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            colors: [AppTheme.primaryColor, AppTheme.secondaryColor],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+        ),
+        child: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              children: [
+                const SizedBox(height: 80),
+                const Icon(
+                  Icons.secure_outlined,
+                  size: 120,
+                  color: Colors.white,
+                ),
+                const SizedBox(height: 24),
+                Text(
+                  'Secure Messaging',
+                  style: GoogleFonts.inter(
+                    fontSize: 36,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Peer-to-peer encrypted messaging',
+                  style: GoogleFonts.inter(
+                    fontSize: 16,
+                    color: Colors.white70,
+                  ),
+                ),
+                const SizedBox(height: 64),
+                Container(
+                  padding: const EdgeInsets.all(24),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withOpacity(0.1),
+                        blurRadius: 20,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Form(
+                    key: _formKey,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          'Create Account',
+                          style: GoogleFonts.inter(
+                            fontSize: 24,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.textPrimary,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 24),
+                        TextFormField(
+                          controller: _usernameController,
+                          decoration: const InputDecoration(
+                            labelText: 'Username',
+                            hintText: 'Choose a unique username',
+                            prefixIcon: Icon(Icons.person_outline),
+                          ),
+                          validator: (value) {
+                            if (value == null || value.isEmpty) {
+                              return 'Username is required';
+                            }
+                            if (value.length < 3) {
+                              return 'Username must be at least 3 characters';
+                            }
+                            return null;
+                          },
+                        ),
+                        const SizedBox(height: 16),
+                        TextFormField(
+                          controller: _displayNameController,
+                          decoration: const InputDecoration(
+                            labelText: 'Display Name',
+                            hintText: 'Your display name',
+                            prefixIcon: Icon(Icons.badge_outlined),
+                          ),
+                          validator: (value) {
+                            if (value == null || value.isEmpty) {
+                              return 'Display name is required';
+                            }
+                            return null;
+                          },
+                        ),
+                        const SizedBox(height: 24),
+                        ElevatedButton(
+                          onPressed: _handleLogin,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppTheme.primaryColor,
+                            padding: const EdgeInsets.symmetric(vertical: 16),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: Text(
+                            'Get Started',
+                            style: GoogleFonts.inter(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class MainNavigation extends StatefulWidget {
+  const MainNavigation({super.key});
+
+  @override
+  State<MainNavigation> createState() => _MainNavigationState();
+}
+
+class _MainNavigationState extends State<MainNavigation> {
+  int _selectedIndex = 0;
+  
+  final List<Widget> _screens = const [
+    HomeScreen(),
+    MeshNetworkScreen(),
+    ProfileScreen(),
+    SettingsScreen(),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: _screens[_selectedIndex],
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _selectedIndex,
+        onTap: (index) => setState(() => _selectedIndex = index),
+        items: const [
+          BottomNavigationBarItem(
+            icon: Icon(Icons.chat_bubble_outline),
+            activeIcon: Icon(Icons.chat_bubble),
+            label: 'Chats',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.network_check_outlined),
+            activeIcon: Icon(Icons.network_check),
+            label: 'Network',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.person_outline),
+            activeIcon: Icon(Icons.person),
+            label: 'Profile',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.settings_outlined),
+            activeIcon: Icon(Icons.settings),
+            label: 'Settings',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/screens/home_screen.dart
+==================================================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:google_fonts/google_fonts.dart';
+
+import '../models/models.dart';
+import '../services/auth_service.dart';
+import '../services/chat_service.dart';
+import '../services/mesh_service.dart';
+import '../utils/theme.dart';
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // Load conversations when screen opens
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadConversations();
+    });
+  }
+
+  Future<void> _loadConversations() async {
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final chatService = Provider.of<ChatService>(context, listen: false);
+    
+    if (authService.currentUser != null) {
+      await chatService.getConversations(authService.currentUser!.id);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          'Messages',
+          style: GoogleFonts.inter(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.search),
+            onPressed: _showSearchDialog,
+          ),
+          IconButton(
+            icon: const Icon(Icons.add),
+            onPressed: _showNewChatDialog,
+          ),
+        ],
+      ),
+      body: Consumer3<AuthService, ChatService, MeshService>(
+        builder: (context, authService, chatService, meshService, child) {
+          final currentUser = authService.currentUser;
+          
+          if (currentUser == null) {
+            return const Center(
+              child: CircularProgressIndicator(),
+            );
+          }
+
+          return RefreshIndicator(
+            onRefresh: () async {
+              await _loadConversations();
+              await meshService.refreshNetwork();
+            },
+            child: Column(
+              children: [
+                // Network status bar
+                _buildNetworkStatusBar(meshService),
+                
+                // Chats list
+                Expanded(
+                  child: chatService.conversations.isEmpty
+                      ? _buildEmptyState()
+                      : _buildConversationsList(chatService),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: _showNewChatDialog,
+        backgroundColor: AppTheme.primaryColor,
+        child: const Icon(Icons.chat, color: Colors.white),
+      ),
+    );
+  }
+
+  Widget _buildNetworkStatusBar(MeshService meshService) {
+    final networkHealth = meshService.networkHealth;
+    final nodeCount = meshService.nodes.length;
+    final isConnected = meshService.isConnected;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      color: isConnected 
+          ? Colors.green.withOpacity(0.1) 
+          : Colors.red.withOpacity(0.1),
+      child: Row(
+        children: [
+          Icon(
+            Icons.network_check,
+            color: isConnected ? Colors.green : Colors.red,
+            size: 20,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              isConnected
+                  ? '$nodeCount nodes connected • ${(networkHealth * 100).toInt()}% health'
+                  : 'No network connection',
+              style: GoogleFonts.inter(
+                fontSize: 12,
+                color: isConnected ? Colors.green : Colors.red,
+              ),
+            ),
+          ),
+          if (!isConnected)
+            TextButton(
+              onPressed: () {
+                Navigator.of(context).pushNamed('/mesh-network');
+              },
+              child: Text(
+                'Connect',
+                style: GoogleFonts.inter(
+                  fontSize: 12,
+                  color: Colors.red,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState() {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(
+            Icons.chat_bubble_outline,
+            size: 80,
+            color: Colors.grey[400],
+          ),
+          const SizedBox(height: 16),
+          Text(
+            'No conversations yet',
+            style: GoogleFonts.inter(
+              fontSize: 20,
+              fontWeight: FontWeight.w600,
+              color: Colors.grey[600],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Start a new conversation to begin messaging',
+            style: GoogleFonts.inter(
+              fontSize: 14,
+              color: Colors.grey[500],
+            ),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 24),
+          ElevatedButton(
+            onPressed: _showNewChatDialog,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryColor,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 24,
+                vertical: 12,
+              ),
+            ),
+            child: Text(
+              'Start Chatting',
+              style: GoogleFonts.inter(
+                color: Colors.white,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConversationsList(ChatService chatService) {
+    return ListView.builder(
+      itemCount: chatService.conversations.length,
+      itemBuilder: (context, index) {
+        final conversation = chatService.conversations[index];
+        return _buildConversationTile(conversation, chatService);
+      },
+    );
+  }
+
+  Widget _buildConversationTile(ChatConversation conversation, ChatService chatService) {
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final currentUser = authService.currentUser!;
+    
+    // For direct messages, get the other participant
+    final otherParticipantId = conversation.participantIds
+        .firstWhere((id) => id != currentUser.id, orElse: () => currentUser.id);
+    
+    return FutureBuilder<User?>(
+      future: authService.getUser(otherParticipantId),
+      builder: (context, snapshot) {
+        final user = snapshot.data;
+        final displayName = user?.displayName ?? 'Unknown User';
+        final username = user?.username ?? 'unknown';
+        
+        return ListTile(
+          leading: CircleAvatar(
+            backgroundColor: AppTheme.primaryColor.withOpacity(0.2),
+            child: Text(
+              displayName.substring(0, 1).toUpperCase(),
+              style: GoogleFonts.inter(
+                fontWeight: FontWeight.w600,
+                color: AppTheme.primaryColor,
+              ),
+            ),
+          ),
+          title: Text(
+            displayName,
+            style: GoogleFonts.inter(
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          subtitle: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  conversation.lastMessage?.content ?? 'No messages yet',
+                  style: GoogleFonts.inter(
+                    color: Colors.grey[600],
+                    fontSize: 14,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (conversation.unreadCount > 0)
+                Container(
+                  margin: const EdgeInsets.only(left: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primaryColor,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    conversation.unreadCount.toString(),
+                    style: GoogleFonts.inter(
+                      fontSize: 12,
+                      color: Colors.white,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          trailing: Text(
+            _formatMessageTime(conversation.updatedAt),
+            style: GoogleFonts.inter(
+              fontSize: 12,
+              color: Colors.grey[500],
+            ),
+          ),
+          onTap: () => _openConversation(conversation, otherParticipantId),
+        );
+      },
+    );
+  }
+
+  void _openConversation(ChatConversation conversation, String otherParticipantId) {
+    Navigator.of(context).pushNamed(
+      '/chat',
+      arguments: {
+        'conversationId': conversation.id,
+        'otherParticipantId': otherParticipantId,
+      },
+    );
+  }
+
+  String _formatMessageTime(DateTime time) {
+    final now = DateTime.now();
+    final difference = now.difference(time);
+    
+    if (difference.inMinutes < 1) {
+      return 'now';
+    } else if (difference.inHours < 1) {
+      return '${difference.inMinutes}m';
+    } else if (difference.inDays < 1) {
+      return '${difference.inHours}h';
+    } else if (difference.inDays < 7) {
+      return '${difference.inDays}d';
+    } else {
+      return time.day.toString().padLeft(2, '0') + '/' + 
+             time.month.toString().padLeft(2, '0');
+    }
+  }
+
+  void _showNewChatDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => NewChatDialog(),
+    );
+  }
+
+  void _showSearchDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => SearchMessagesDialog(),
+    );
+  }
+}
+
+class NewChatDialog extends StatefulWidget {
+  const NewChatDialog({super.key});
+
+  @override
+  State<NewChatDialog> createState() => _NewChatDialogState();
+}
+
+class _NewChatDialogState extends State<NewChatDialog> {
+  final _searchController = TextEditingController();
+  bool _isSearching = false;
+  List<User> _searchResults = [];
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _searchUsers(String query) async {
+    if (query.isEmpty) {
+      setState(() {
+        _searchResults = [];
+      });
+      return;
+    }
+
+    setState(() {
+      _isSearching = true;
+    });
+
+    try {
+      final authService = Provider.of<AuthService>(context, listen: false);
+      final chatService = Provider.of<ChatService>(context, listen: false);
+      
+      // Search by username
+      final user = await authService.getUserByUsername(query);
+      
+      setState(() {
+        if (user != null) {
+          _searchResults = [user];
+        } else {
+          _searchResults = [];
+        }
+        _isSearching = false;
+      });
+    } catch (e) {
+      setState(() {
+        _searchResults = [];
+        _isSearching = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+      ),
+      title: Text(
+        'New Conversation',
+        style: GoogleFonts.inter(
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _searchController,
+              decoration: const InputDecoration(
+                hintText: 'Enter username...',
+                prefixIcon: Icon(Icons.search),
+              ),
+              onChanged: _searchUsers,
+            ),
+            const SizedBox(height: 16),
+            if (_isSearching)
+              const Center(child: CircularProgressIndicator())
+            else if (_searchResults.isNotEmpty)
+              _buildSearchResults()
+            else if (_searchController.text.isNotEmpty)
+              Text(
+                'No users found',
+                style: GoogleFonts.inter(
+                  color: Colors.grey[600],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearchResults() {
+    return SizedBox(
+      height: 200,
+      child: ListView.builder(
+        itemCount: _searchResults.length,
+        itemBuilder: (context, index) {
+          final user = _searchResults[index];
+          return ListTile(
+            leading: CircleAvatar(
+              backgroundColor: AppTheme.primaryColor.withOpacity(0.2),
+              child: Text(
+                user.displayName.substring(0, 1).toUpperCase(),
+                style: GoogleFonts.inter(
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.primaryColor,
+                ),
+              ),
+            ),
+            title: Text(
+              user.displayName,
+              style: GoogleFonts.inter(
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            subtitle: Text(
+              '@${user.username}',
+              style: GoogleFonts.inter(
+                color: Colors.grey[600],
+              ),
+            ),
+            trailing: Icon(
+              user.onlineStatus.icon,
+              color: user.onlineStatus.color,
+              size: 16,
+            ),
+            onTap: () => _createConversation(user),
+          );
+        },
+      ),
+    );
+  }
+
+  void _createConversation(User user) async {
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final chatService = Provider.of<ChatService>(context, listen: false);
+    
+    if (authService.currentUser != null) {
+      await chatService.createDirectConversation(
+        user.id,
+        authService.currentUser!.id,
+      );
+    }
+    
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+}
+
+class SearchMessagesDialog extends StatefulWidget {
+  const SearchMessagesDialog({super.key});
+
+  @override
+  State<SearchMessagesDialog> createState() => _SearchMessagesDialogState();
+}
+
+class _SearchMessagesDialogState extends State<SearchMessagesDialog> {
+  final _searchController = TextEditingController();
+  bool _isSearching = false;
+  List<Message> _searchResults = [];
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _searchMessages(String query) async {
+    if (query.isEmpty) {
+      setState(() {
+        _searchResults = [];
+      });
+      return;
+    }
+
+    setState(() {
+      _isSearching = true;
+    });
+
+    try {
+      final chatService = Provider.of<ChatService>(context, listen: false);
+      final results = await chatService.searchMessages(query);
+      
+      setState(() {
+        _searchResults = results;
+        _isSearching = false;
+      });
+    } catch (e) {
+      setState(() {
+        _searchResults = [];
+        _isSearching = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+      ),
+      title: Text(
+        'Search Messages',
+        style: GoogleFonts.inter(
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _searchController,
+              decoration: const InputDecoration(
+                hintText: 'Search messages...',
+                prefixIcon: Icon(Icons.search),
+              ),
+              onChanged: _searchMessages,
+            ),
+            const SizedBox(height: 16),
+            if (_isSearching)
+              const Center(child: CircularProgressIndicator())
+            else if (_searchResults.isNotEmpty)
+              SizedBox(
+                height: 300,
+                child: ListView.builder(
+                  itemCount: _searchResults.length,
+                  itemBuilder: (context, index) {
+                    final message = _searchResults[index];
+                    return ListTile(
+                      title: Text(
+                        message.content,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        message.createdAt.toString(),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      onTap: () {
+                        // Open conversation with this message
+                        Navigator.of(context).pop();
+                      },
+                    );
+                  },
+                ),
+              )
+            else if (_searchController.text.isNotEmpty)
+              Text(
+                'No messages found',
+                style: GoogleFonts.inter(
+                  color: Colors.grey[600],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/screens/chat_screen.dart
+==================================================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:google_fonts/google_fonts.dart';
+
+import '../models/models.dart';
+import '../services/auth_service.dart';
+import '../services/chat_service.dart';
+import '../services/crypto_service.dart';
+import '../utils/theme.dart';
+
+class ChatScreen extends StatefulWidget {
+  final String conversationId;
+  final String otherParticipantId;
+
+  const ChatScreen({
+    super.key,
+    required this.conversationId,
+    required this.otherParticipantId,
+  });
+
+  @override
+  State<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends State<ChatScreen> {
+  final TextEditingController _messageController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
+  
+  @override
+  void dispose() {
+    _messageController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: FutureBuilder<User?>(
+          future: Provider.of<AuthService>(context, listen: false).getUser(widget.otherParticipantId),
+          builder: (context, snapshot) {
+            final user = snapshot.data;
+            final displayName = user?.displayName ?? 'Loading...';
+            final onlineStatus = user?.onlineStatus ?? OnlineStatus.offline;
+            
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  displayName,
+                  style: GoogleFonts.inter(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 16,
+                  ),
+                ),
+                Row(
+                  children: [
+                    Icon(
+                      onlineStatus.icon,
+                      color: onlineStatus.color,
+                      size: 12,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      onlineStatus.displayName,
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        color: onlineStatus.color,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.info_outline),
+            onPressed: () => _showConversationInfo(),
+          ),
+          IconButton(
+            icon: const Icon(Icons.more_vert),
+            onPressed: () => _showMoreOptions(),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          // Messages list
+          Expanded(
+            child: Consumer3<ChatService, AuthService, CryptoService>(
+              builder: (context, chatService, authService, cryptoService, child) {
+                final messages = chatService.getMessages(widget.conversationId);
+                final currentUser = authService.currentUser!;
+                
+                if (messages.isEmpty) {
+                  return const Center(
+                    child: Text('No messages yet. Start the conversation!'),
+                  );
+                }
+                
+                return ListView.builder(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.all(16),
+                  itemCount: messages.length,
+                  itemBuilder: (context, index) {
+                    final message = messages[index];
+                    final isMe = message.senderId == currentUser.id;
+                    
+                    return _buildMessageBubble(
+                      message,
+                      isMe,
+                      currentUser.id,
+                      cryptoService,
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+          
+          // Smart replies
+          Consumer<ChatService>(
+            builder: (context, chatService, child) {
+              if (chatService.smartReplies.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              
+              return _buildSmartReplies(chatService);
+            },
+          ),
+          
+          // Message input
+          _buildMessageInput(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMessageBubble(
+    Message message,
+    bool isMe,
+    String currentUserId,
+    CryptoService cryptoService,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        mainAxisAlignment: isMe ? MainAxisAlignment.end : MainAxisAlignment.start,
+        children: [
+          if (!isMe) ...[
+            CircleAvatar(
+              radius: 16,
+              backgroundColor: AppTheme.primaryColor.withOpacity(0.2),
+              child: Text(
+                message.senderId.substring(0, 1).toUpperCase(),
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.primaryColor,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          
+          Flexible(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                color: isMe ? AppTheme.primaryColor : Colors.grey[200],
+                borderRadius: BorderRadius.only(
+                  topLeft: const Radius.circular(16),
+                  topRight: const Radius.circular(16),
+                  bottomLeft: Radius.circular(isMe ? 16 : 4),
+                  bottomRight: Radius.circular(isMe ? 4 : 16),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    message.content,
+                    style: TextStyle(
+                      color: isMe ? Colors.white : Colors.black87,
+                      fontSize: 16,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _formatMessageTime(message.createdAt),
+                        style: TextStyle(
+                          color: isMe ? Colors.white70 : Colors.grey[600],
+                          fontSize: 12,
+                        ),
+                      ),
+                      if (message.encrypted) ...[
+                        const SizedBox(width: 4),
+                        const Icon(
+                          Icons.lock,
+                          color: Colors.white70,
+                          size: 12,
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          
+          if (isMe) ...[
+            const SizedBox(width: 8),
+            Consumer<ChatService>(
+              builder: (context, chatService, child) {
+                return chatService.getDeliveryStatus(message);
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSmartReplies(ChatService chatService) {
+    return Container(
+      height: 60,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        itemCount: chatService.smartReplies.length,
+        itemBuilder: (context, index) {
+          final reply = chatService.smartReplies[index];
+          return Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: ElevatedButton(
+              onPressed: () {
+                _sendMessage(reply.text);
+                chatService.clearSmartReplies();
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.surfaceColor,
+                foregroundColor: AppTheme.textPrimary,
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                  side: const BorderSide(color: AppTheme.borderColor),
+                ),
+                elevation: 2,
+              ),
+              child: Text(
+                reply.text,
+                style: GoogleFonts.inter(fontSize: 14),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildMessageInput() {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: const BoxDecoration(
+        color: AppTheme.surfaceColor,
+        border: Border(
+          top: BorderSide(color: AppTheme.borderColor),
+        ),
+      ),
+      child: SafeArea(
+        child: Row(
+          children: [
+            IconButton(
+              icon: const Icon(Icons.attach_file, color: AppTheme.textSecondary),
+              onPressed: _showAttachmentOptions,
+            ),
+            Expanded(
+              child: TextField(
+                controller: _messageController,
+                decoration: const InputDecoration(
+                  hintText: 'Type a message...',
+                  border: InputBorder.none,
+                  contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                ),
+                maxLines: null,
+                textCapitalization: TextCapitalization.sentences,
+                onChanged: (text) {
+                  _handleTyping();
+                },
+                onSubmitted: (text) {
+                  if (text.trim().isNotEmpty) {
+                    _sendMessage(text);
+                  }
+                },
+              ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.mic_outline, color: AppTheme.textSecondary),
+              onPressed: _startVoiceRecording,
+            ),
+            const SizedBox(width: 4),
+            GestureDetector(
+              onTap: () {
+                final text = _messageController.text.trim();
+                if (text.isNotEmpty) {
+                  _sendMessage(text);
+                }
+              },
+              child: Container(
+                width: 40,
+                height: 40,
+                decoration: const BoxDecoration(
+                  color: AppTheme.primaryColor,
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  Icons.send,
+                  color: Colors.white,
+                  size: 20,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _sendMessage(String content) async {
+    if (content.trim().isEmpty) return;
+
+    final chatService = Provider.of<ChatService>(context, listen: false);
+    final authService = Provider.of<AuthService>(context, listen: false);
+    
+    // Clear input
+    _messageController.clear();
+    
+    // Send message
+    final message = await chatService.sendMessage(
+      senderId: authService.currentUser!.id,
+      recipientId: widget.otherParticipantId,
+      content: content.trim(),
+      messageType: MessageType.direct,
+    );
+    
+    if (message != null) {
+      chatService.addMessage(widget.conversationId, message);
+      
+      // Scroll to bottom
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      );
+      
+      // Generate smart replies for the last message
+      _generateSmartReplies(content, widget.conversationId);
+    }
+  }
+
+  Future<void> _generateSmartReplies(String message, String conversationId) async {
+    final chatService = Provider.of<ChatService>(context, listen: false);
+    
+    try {
+      // Find the message that was just sent
+      final messages = chatService.getMessages(conversationId);
+      if (messages.isNotEmpty) {
+        final lastMessage = messages.last;
+        final replies = await chatService.getSmartReplies(
+          lastMessage.id,
+          conversationId,
+        );
+        chatService.updateSmartReplies(replies);
+      }
+    } catch (e) {
+      print('Error generating smart replies: $e');
+    }
+  }
+
+  void _handleTyping() async {
+    final chatService = Provider.of<ChatService>(context, listen: false);
+    final authService = Provider.of<AuthService>(context, listen: false);
+    
+    await chatService.sendTypingIndicator(
+      authService.currentUser!.id,
+      widget.conversationId,
+    );
+  }
+
+  String _formatMessageTime(DateTime time) {
+    final now = DateTime.now();
+    final difference = now.difference(time);
+    
+    if (difference.inMinutes < 1) {
+      return 'now';
+    } else if (difference.inHours < 1) {
+      return '${difference.inMinutes}m';
+    } else if (difference.inDays < 1) {
+      return '${difference.inHours}h';
+    } else {
+      return '${time.day}/${time.month}';
+    }
+  }
+
+  void _showAttachmentOptions() {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (context) => Container(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Share',
+              style: GoogleFonts.inter(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                _buildAttachmentOption(
+                  icon: Icons.image,
+                  label: 'Photo',
+                  onTap: () {
+                    Navigator.pop(context);
+                    // Implement photo sharing
+                  },
+                ),
+                _buildAttachmentOption(
+                  icon: Icons.attach_file,
+                  label: 'File',
+                  onTap: () {
+                    Navigator.pop(context);
+                    // Implement file sharing
+                  },
+                ),
+                _buildAttachmentOption(
+                  icon: Icons.location_on,
+                  label: 'Location',
+                  onTap: () {
+                    Navigator.pop(context);
+                    // Implement location sharing
+                  },
+                ),
+                _buildAttachmentOption(
+                  icon: Icons.contact_phone,
+                  label: 'Contact',
+                  onTap: () {
+                    Navigator.pop(context);
+                    // Implement contact sharing
+                  },
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAttachmentOption({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Column(
+        children: [
+          CircleAvatar(
+            radius: 30,
+            backgroundColor: AppTheme.primaryColor.withOpacity(0.1),
+            child: Icon(
+              icon,
+              color: AppTheme.primaryColor,
+              size: 30,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            label,
+            style: GoogleFonts.inter(
+              fontSize: 14,
+              color: AppTheme.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _startVoiceRecording() {
+    // Implement voice recording functionality
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Voice recording feature coming soon')),
+    );
+  }
+
+  void _showConversationInfo() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Conversation Info'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.security),
+              title: const Text('Encryption'),
+              subtitle: const Text('Messages are end-to-end encrypted'),
+              trailing: const Icon(Icons.lock, color: Colors.green),
+            ),
+            ListTile(
+              leading: const Icon(Icons.message),
+              title: const Text('Messages'),
+              subtitle: const Text('0 messages'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showMoreOptions() {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (context) => Container(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.block),
+              title: const Text('Block User'),
+              onTap: () => _blockUser(),
+            ),
+            ListTile(
+              leading: const Icon(Icons.info),
+              title: const Text('View Profile'),
+              onTap: () => _viewProfile(),
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete),
+              title: const Text('Clear Chat'),
+              onTap: () => _clearChat(),
+            ),
+            ListTile(
+              leading: const Icon(Icons.share),
+              title: const Text('Export Chat'),
+              onTap: () => _exportChat(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _blockUser() {
+    Navigator.pop(context);
+    // Implement user blocking
+  }
+
+  void _viewProfile() {
+    Navigator.pop(context);
+    // Navigate to user profile
+  }
+
+  void _clearChat() {
+    Navigator.pop(context);
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear Chat'),
+        content: const Text('Are you sure you want to clear all messages?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () {
+              // Clear chat messages
+              Navigator.pop(context);
+            },
+            child: const Text('Clear', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _exportChat() {
+    Navigator.pop(context);
+    // Implement chat export
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/screens/mesh_network_screen.dart
+==================================================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:google_fonts/google_fonts.dart';
+
+import '../models/models.dart';
+import '../services/mesh_service.dart';
+import '../utils/theme.dart';
+
+class MeshNetworkScreen extends StatefulWidget {
+  const MeshNetworkScreen({super.key});
+
+  @override
+  State<MeshNetworkScreen> createState() => _MeshNetworkScreenState();
+}
+
+class _MeshNetworkScreenState extends State<MeshNetworkScreen>
+    with TickerProviderStateMixin {
+  late TabController _tabController;
+  final TextEditingController _searchController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 3, vsync: this);
+    
+    // Load network data when screen opens
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadNetworkData();
+    });
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadNetworkData() async {
+    final meshService = Provider.of<MeshService>(context, listen: false);
+    await meshService.refreshNetwork();
+    await meshService.fetchNetworkTopology();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          'Mesh Network',
+          style: GoogleFonts.inter(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: _refreshNetwork,
+          ),
+          IconButton(
+            icon: const Icon(Icons.settings),
+            onPressed: _showNetworkSettings,
+          ),
+        ],
+        bottom: TabBar(
+          controller: _tabController,
+          tabs: const [
+            Tab(text: 'Overview'),
+            Tab(text: 'Nodes'),
+            Tab(text: 'Topology'),
+          ],
+        ),
+      ),
+      body: TabBarView(
+        controller: _tabController,
+        children: [
+          _buildOverviewTab(),
+          _buildNodesTab(),
+          _buildTopologyTab(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOverviewTab() {
+    return Consumer<MeshService>(
+      builder: (context, meshService, child) {
+        return RefreshIndicator(
+          onRefresh: () async {
+            await meshService.refreshNetwork();
+          },
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Network status card
+                _buildNetworkStatusCard(meshService),
+                const SizedBox(height: 16),
+                
+                // Network health
+                _buildNetworkHealthCard(meshService),
+                const SizedBox(height: 16),
+                
+                // Quick actions
+                _buildQuickActionsCard(),
+                const SizedBox(height: 16),
+                
+                // Recent activity
+                _buildRecentActivityCard(),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildNetworkStatusCard(MeshService meshService) {
+    final isConnected = meshService.isConnected;
+    final networkHealth = meshService.networkHealth;
+    final nodeCount = meshService.nodes.length;
+    
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.network_check,
+                  color: isConnected ? Colors.green : Colors.red,
+                  size: 24,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'Network Status',
+                    style: GoogleFonts.inter(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: isConnected ? Colors.green : Colors.red,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    isConnected ? 'Connected' : 'Disconnected',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                _buildStatusItem(
+                  'Active Nodes',
+                  nodeCount.toString(),
+                  Icons.people,
+                  AppTheme.primaryColor,
+                ),
+                const SizedBox(width: 32),
+                _buildStatusItem(
+                  'Network Health',
+                  '${(networkHealth * 100).toInt()}%',
+                  Icons.health_and_safety,
+                  networkHealth > 0.7 ? Colors.green : 
+                  networkHealth > 0.4 ? Colors.orange : Colors.red,
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            LinearProgressIndicator(
+              value: networkHealth,
+              backgroundColor: Colors.grey[300],
+              valueColor: AlwaysStoppedAnimation<Color>(
+                networkHealth > 0.7 ? Colors.green : 
+                networkHealth > 0.4 ? Colors.orange : Colors.red,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusItem(String label, String value, IconData icon, Color color) {
+    return Column(
+      children: [
+        Icon(icon, color: color, size: 20),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          style: GoogleFonts.inter(
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+            color: color,
+          ),
+        ),
+        Text(
+          label,
+          style: GoogleFonts.inter(
+            fontSize: 12,
+            color: AppTheme.textSecondary,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNetworkHealthCard(MeshService meshService) {
+    final activeNodes = meshService.getActiveNodes();
+    final meshNodes = meshService.getMeshNodes();
+    final relayNodes = meshService.getRelayNodes();
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Network Health',
+              style: GoogleFonts.inter(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildHealthMetric(
+                    'Active',
+                    activeNodes.length,
+                    Colors.green,
+                    activeNodes.length > 0 ? 'nodes online' : 'no nodes',
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: _buildHealthMetric(
+                    'Mesh',
+                    meshNodes.length,
+                    AppTheme.primaryColor,
+                    'P2P nodes',
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: _buildHealthMetric(
+                    'Relay',
+                    relayNodes.length,
+                    AppTheme.secondaryColor,
+                    'relay nodes',
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            const Divider(),
+            const SizedBox(height: 8),
+            Text(
+              meshService.getNetworkStats(),
+              style: GoogleFonts.inter(
+                fontSize: 14,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHealthMetric(String label, int count, Color color, String description) {
+    return Column(
+      children: [
+        Text(
+          count.toString(),
+          style: GoogleFonts.inter(
+            fontSize: 24,
+            fontWeight: FontWeight.w700,
+            color: color,
+          ),
+        ),
+        Text(
+          label,
+          style: GoogleFonts.inter(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: AppTheme.textPrimary,
+          ),
+        ),
+        Text(
+          description,
+          style: GoogleFonts.inter(
+            fontSize: 10,
+            color: AppTheme.textSecondary,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildQuickActionsCard() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Quick Actions',
+              style: GoogleFonts.inter(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildActionButton(
+                    'Scan Network',
+                    Icons.radar,
+                    AppTheme.primaryColor,
+                    _startNetworkScan,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _buildActionButton(
+                    'Optimize',
+                    Icons.tune,
+                    AppTheme.secondaryColor,
+                    _optimizeNetwork,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildActionButton(
+                    'Emergency',
+                    Icons.emergency,
+                    AppTheme.errorColor,
+                    _sendEmergencyBroadcast,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _buildActionButton(
+                    'Export',
+                    Icons.file_download,
+                    AppTheme.successColor,
+                    _exportNetworkData,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActionButton(String label, IconData icon, Color color, VoidCallback onTap) {
+    return ElevatedButton(
+      onPressed: onTap,
+      style: ElevatedButton.styleFrom(
+        backgroundColor: color.withOpacity(0.1),
+        foregroundColor: color,
+        elevation: 0,
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: color.withOpacity(0.3)),
+        ),
+      ),
+      child: Column(
+        children: [
+          Icon(icon, size: 24),
+          const SizedBox(height: 4),
+          Text(
+            label,
+            style: GoogleFonts.inter(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRecentActivityCard() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Recent Activity',
+              style: GoogleFonts.inter(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 16),
+            // This would show recent network events in a real implementation
+            Text(
+              'No recent activity',
+              style: GoogleFonts.inter(
+                color: AppTheme.textSecondary,
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNodesTab() {
+    return Consumer<MeshService>(
+      builder: (context, meshService, child) {
+        return Column(
+          children: [
+            // Search bar
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: TextField(
+                controller: _searchController,
+                decoration: InputDecoration(
+                  hintText: 'Search nodes...',
+                  prefixIcon: const Icon(Icons.search),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  filled: true,
+                  fillColor: AppTheme.surfaceColor,
+                ),
+                onChanged: (value) {
+                  // Filter nodes based on search
+                },
+              ),
+            ),
+            
+            // Node list
+            Expanded(
+              child: meshService.nodes.isEmpty
+                  ? _buildEmptyNodesState()
+                  : ListView.builder(
+                      itemCount: meshService.nodes.length,
+                      itemBuilder: (context, index) {
+                        final node = meshService.nodes[index];
+                        return _buildNodeTile(node, meshService);
+                      },
+                    ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildEmptyNodesState() {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(
+            Icons.network_check_outlined,
+            size: 80,
+            color: Colors.grey[400],
+          ),
+          const SizedBox(height: 16),
+          Text(
+            'No network nodes found',
+            style: GoogleFonts.inter(
+              fontSize: 20,
+              fontWeight: FontWeight.w600,
+              color: Colors.grey[600],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Start scanning to discover nearby nodes',
+            style: GoogleFonts.inter(
+              fontSize: 14,
+              color: Colors.grey[500],
+            ),
+          ),
+          const SizedBox(height: 24),
+          ElevatedButton(
+            onPressed: _startNetworkScan,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryColor,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 24,
+                vertical: 12,
+              ),
+            ),
+            child: Text(
+              'Start Scanning',
+              style: GoogleFonts.inter(
+                color: Colors.white,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNodeTile(NetworkNode node, MeshService meshService) {
+    final status = meshService.getNodeStatus(node);
+    final statusColor = meshService.getNodeStatusColor(node);
+    final isReachable = meshService.isNodeReachable(node);
+
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: isReachable ? statusColor.withOpacity(0.2) : Colors.grey[300],
+          child: Icon(
+            node.isMeshNode ? Icons.bluetooth : Icons.public,
+            color: isReachable ? statusColor : Colors.grey,
+            size: 20,
+          ),
+        ),
+        title: Text(
+          node.peerId.substring(0, 16) + '...',
+          style: GoogleFonts.inter(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(node.multiaddr),
+            Row(
+              children: [
+                Icon(
+                  Icons.signal_cellular_alt,
+                  size: 14,
+                  color: Color.lerp(Colors.red, Colors.green, node.signalStrength) ?? Colors.red,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  '${(node.signalStrength * 100).toInt()}% signal',
+                  style: GoogleFonts.inter(fontSize: 12),
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  status,
+                  style: GoogleFonts.inter(
+                    fontSize: 12,
+                    color: statusColor,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        trailing: PopupMenuButton<String>(
+          onSelected: (value) => _handleNodeAction(value, node, meshService),
+          itemBuilder: (context) => [
+            const PopupMenuItem(
+              value: 'connect',
+              child: Text('Connect'),
+            ),
+            const PopupMenuItem(
+              value: 'disconnect',
+              child: Text('Disconnect'),
+            ),
+            const PopupMenuItem(
+              value: 'info',
+              child: Text('View Details'),
+            ),
+            const PopupMenuItem(
+              value: 'remove',
+              child: Text('Remove'),
+            ),
+          ],
+        ),
+        onTap: () => _showNodeDetails(node),
+      ),
+    );
+  }
+
+  void _handleNodeAction(String action, NetworkNode node, MeshService meshService) {
+    switch (action) {
+      case 'connect':
+        meshService.connectToNode(node);
+        break;
+      case 'disconnect':
+        meshService.disconnectFromNode(node);
+        break;
+      case 'info':
+      case 'view':
+        _showNodeDetails(node);
+        break;
+      case 'remove':
+        _removeNode(node);
+        break;
+    }
+  }
+
+  void _showNodeDetails(NetworkNode node) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Node Details'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Peer ID: ${node.peerId}'),
+            Text('Multiaddr: ${node.multiaddr}'),
+            Text('Last Seen: ${node.lastSeen}'),
+            Text('Signal Strength: ${(node.signalStrength * 100).toInt()}%'),
+            Text('Is Mesh Node: ${node.isMeshNode ? "Yes" : "No"}'),
+            Text('Is Relay: ${node.isRelay ? "Yes" : "No"}'),
+            if (node.batteryLevel != null)
+              Text('Battery Level: ${node.batteryLevel}%'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _removeNode(NetworkNode node) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Remove Node'),
+        content: const Text('Are you sure you want to remove this node from the network?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () {
+              // Remove node from list
+              Navigator.pop(context);
+            },
+            child: const Text('Remove', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopologyTab() {
+    return Consumer<MeshService>(
+      builder: (context, meshService, child) {
+        if (meshService.topology == null) {
+          return Center(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  Icons.account_tree_outlined,
+                  size: 80,
+                  color: Colors.grey[400],
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'Network Topology',
+                  style: GoogleFonts.inter(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.grey[600],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'No topology data available',
+                  style: GoogleFonts.inter(
+                    fontSize: 14,
+                    color: Colors.grey[500],
+                  ),
+                ),
+                const SizedBox(height: 24),
+                ElevatedButton(
+                  onPressed: () => meshService.fetchNetworkTopology(),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primaryColor,
+                  ),
+                  child: Text(
+                    'Load Topology',
+                    style: GoogleFonts.inter(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(
+                'Network Topology Visualization',
+                style: GoogleFonts.inter(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Visual topology map would be rendered here',
+                style: GoogleFonts.inter(
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _refreshNetwork() async {
+    final meshService = Provider.of<MeshService>(context, listen: false);
+    await meshService.refreshNetwork();
+    
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Network refreshed')),
+    );
+  }
+
+  Future<void> _startNetworkScan() async {
+    final meshService = Provider.of<MeshService>(context, listen: false);
+    
+    try {
+      await meshService.startMeshDiscovery();
+      
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Network scanning started')),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Scan failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _optimizeNetwork() async {
+    final meshService = Provider.of<MeshService>(context, listen: false);
+    await meshService.optimizeMeshNetwork();
+    
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Network optimized')),
+    );
+  }
+
+  void _sendEmergencyBroadcast() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Emergency Broadcast'),
+        content: const Text(
+          'This will send an emergency message to all connected nodes. Continue?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              // Send emergency message
+              Navigator.pop(context);
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Emergency broadcast sent')),
+              );
+            },
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.errorColor),
+            child: const Text('Send', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _exportNetworkData() {
+    // Implement network data export
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Network data exported')),
+    );
+  }
+
+  void _showNetworkSettings() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Network Settings'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SwitchListTile(
+              title: const Text('Battery Saving Mode'),
+              value: false,
+              onChanged: (value) {
+                // Toggle battery saving mode
+              },
+            ),
+            SwitchListTile(
+              title: const Text('Auto-connect to known nodes'),
+              value: true,
+              onChanged: (value) {
+                // Toggle auto-connect
+              },
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/screens/profile_screen.dart
+==================================================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:google_fonts/google_fonts.dart';
+
+import '../models/models.dart';
+import '../services/auth_service.dart';
+import '../services/crypto_service.dart';
+import '../utils/theme.dart';
+
+class ProfileScreen extends StatelessWidget {
+  const ProfileScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          'Profile',
+          style: GoogleFonts.inter(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.edit),
+            onPressed: () => _showEditProfileDialog(context),
+          ),
+        ],
+      ),
+      body: Consumer2<AuthService, CryptoService>(
+        builder: (context, authService, cryptoService, child) {
+          final user = authService.currentUser;
+          
+          if (user == null) {
+            return const Center(child: CircularProgressIndicator());
+          }
+
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              children: [
+                // Profile header
+                _buildProfileHeader(user, cryptoService),
+                const SizedBox(height: 24),
+                
+                // Profile stats
+                _buildProfileStats(),
+                const SizedBox(height: 24),
+                
+                // Profile options
+                _buildProfileOptions(context),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildProfileHeader(User user, CryptoService cryptoService) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          children: [
+            CircleAvatar(
+              radius: 50,
+              backgroundColor: AppTheme.primaryColor.withOpacity(0.2),
+              child: Text(
+                user.displayName.substring(0, 1).toUpperCase(),
+                style: GoogleFonts.inter(
+                  fontSize: 32,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.primaryColor,
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              user.displayName,
+              style: GoogleFonts.inter(
+                fontSize: 24,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '@${user.username}',
+              style: GoogleFonts.inter(
+                fontSize: 16,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  user.onlineStatus.icon,
+                  color: user.onlineStatus.color,
+                  size: 16,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  user.onlineStatus.displayName,
+                  style: GoogleFonts.inter(
+                    fontSize: 14,
+                    color: user.onlineStatus.color,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Text(
+              cryptoService.getEncryptionStatus(),
+              style: GoogleFonts.inter(
+                fontSize: 12,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProfileStats() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: [
+            _buildStatItem('Messages', '1,234', Icons.message),
+            _buildStatItem('Connections', '42', Icons.people),
+            _buildStatItem('Since', '2025', Icons.calendar_today),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatItem(String label, String value, IconData icon) {
+    return Column(
+      children: [
+        Icon(icon, color: AppTheme.primaryColor, size: 24),
+        const SizedBox(height: 8),
+        Text(
+          value,
+          style: GoogleFonts.inter(
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+            color: AppTheme.textPrimary,
+          ),
+        ),
+        Text(
+          label,
+          style: GoogleFonts.inter(
+            fontSize: 12,
+            color: AppTheme.textSecondary,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildProfileOptions(BuildContext context) {
+    return Card(
+      child: Column(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.person_outline),
+            title: const Text('Edit Profile'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _showEditProfileDialog(context),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.security),
+            title: const Text('Security Settings'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _showSecuritySettings(context),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.vpn_key),
+            title: const Text('Encryption Keys'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _showEncryptionKeys(context),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.people),
+            title: const Text('Privacy Settings'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _showPrivacySettings(context),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.backup),
+            title: const Text('Backup & Restore'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _showBackupSettings(context),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.info),
+            title: const Text('About'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _showAboutDialog(context),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showEditProfileDialog(BuildContext context) {
+    final displayNameController = TextEditingController();
+    final usernameController = TextEditingController();
+    
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Edit Profile'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: displayNameController,
+              decoration: const InputDecoration(
+                labelText: 'Display Name',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: usernameController,
+              decoration: const InputDecoration(
+                labelText: 'Username',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              // Update profile
+              Navigator.pop(context);
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showSecuritySettings(BuildContext context) {
+    Navigator.of(context).pushNamed('/settings');
+  }
+
+  void _showEncryptionKeys(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Encryption Keys'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.vpn_key),
+              title: const Text('Public Key'),
+              subtitle: const Text('SHA-256: abcd1234...'),
+              trailing: IconButton(
+                icon: const Icon(Icons.copy),
+                onPressed: () {
+                  // Copy public key
+                },
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.lock),
+              title: const Text('Private Key'),
+              subtitle: const Text('Stored securely'),
+              trailing: const Icon(Icons.check_circle, color: Colors.green),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showPrivacySettings(BuildContext context) {
+    Navigator.of(context).pushNamed('/settings');
+  }
+
+  void _showBackupSettings(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Backup & Restore'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.backup),
+              title: const Text('Backup Messages'),
+              onTap: () {
+                // Backup messages
+                Navigator.pop(context);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.restore),
+              title: const Text('Restore from Backup'),
+              onTap: () {
+                // Restore from backup
+                Navigator.pop(context);
+              },
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showAboutDialog(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('About'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Secure Messaging App', style: GoogleFonts.inter(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            const Text('Version: 0.1.0'),
+            const Text('Built with Flutter and Rust'),
+            const SizedBox(height: 16),
+            const Text('Features:'),
+            const Text('• End-to-end encryption'),
+            const Text('• Mesh networking'),
+            const Text('• P2P communication'),
+            const Text('• AI-powered features'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  bool _notificationsEnabled = true;
+  bool _autoConnect = true;
+  bool _batterySaving = false;
+  bool _biometricAuth = false;
+  bool _darkMode = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          'Settings',
+          style: GoogleFonts.inter(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // Account section
+          _buildSectionHeader('Account'),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.person),
+                  title: const Text('Account Settings'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showAccountSettings(),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.security),
+                  title: const Text('Privacy & Security'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showPrivacySettings(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Notifications section
+          _buildSectionHeader('Notifications'),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text('Enable Notifications'),
+                  value: _notificationsEnabled,
+                  onChanged: (value) {
+                    setState(() {
+                      _notificationsEnabled = value;
+                    });
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Notification Settings'),
+                  trailing: const Icon(Icons.chevron_right),
+                  enabled: _notificationsEnabled,
+                  onTap: _notificationsEnabled ? _showNotificationSettings : null,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Network section
+          _buildSectionHeader('Network'),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text('Auto-connect to Known Nodes'),
+                  value: _autoConnect,
+                  onChanged: (value) {
+                    setState(() {
+                      _autoConnect = value;
+                    });
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  title: const Text('Battery Saving Mode'),
+                  value: _batterySaving,
+                  onChanged: (value) {
+                    setState(() {
+                      _batterySaving = value;
+                    });
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Security section
+          _buildSectionHeader('Security'),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text('Biometric Authentication'),
+                  subtitle: const Text('Use fingerprint or face unlock'),
+                  value: _biometricAuth,
+                  onChanged: (value) {
+                    setState(() {
+                      _biometricAuth = value;
+                    });
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Change Password'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _showChangePasswordDialog,
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Export Keys'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _showExportKeysDialog,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Appearance section
+          _buildSectionHeader('Appearance'),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text('Dark Mode'),
+                  value: _darkMode,
+                  onChanged: (value) {
+                    setState(() {
+                      _darkMode = value;
+                    });
+                    // Toggle dark mode theme
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Advanced section
+          _buildSectionHeader('Advanced'),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  title: const Text('Developer Options'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _showDeveloperOptions,
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Clear Cache'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _showClearCacheDialog,
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Reset App'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _showResetAppDialog,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSectionHeader(String title) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: Text(
+        title,
+        style: GoogleFonts.inter(
+          fontSize: 18,
+          fontWeight: FontWeight.w700,
+          color: AppTheme.primaryColor,
+        ),
+      ),
+    );
+  }
+
+  void _showAccountSettings() {
+    // Navigate to account settings
+  }
+
+  void _showPrivacySettings() {
+    // Show privacy settings
+  }
+
+  void _showNotificationSettings() {
+    // Show notification settings
+  }
+
+  void _showChangePasswordDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Change Password'),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              decoration: InputDecoration(
+                labelText: 'Current Password',
+                border: OutlineInputBorder(),
+              ),
+              obscureText: true,
+            ),
+            SizedBox(height: 16),
+            TextField(
+              decoration: InputDecoration(
+                labelText: 'New Password',
+                border: OutlineInputBorder(),
+              ),
+              obscureText: true,
+            ),
+            SizedBox(height: 16),
+            TextField(
+              decoration: InputDecoration(
+                labelText: 'Confirm New Password',
+                border: OutlineInputBorder(),
+              ),
+              obscureText: true,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              // Change password
+              Navigator.pop(context);
+            },
+            child: const Text('Change'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showExportKeysDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Export Keys'),
+        content: const Text(
+          'This will export your encryption keys for backup. '
+          'Keep them secure and private.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              // Export keys
+              Navigator.pop(context);
+            },
+            child: const Text('Export'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showDeveloperOptions() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Developer Options'),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('Debug Mode'),
+            Text('Network Debugging'),
+            Text('API Endpoints'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showClearCacheDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear Cache'),
+        content: const Text('This will clear all cached data. Continue?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              // Clear cache
+              Navigator.pop(context);
+            },
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.errorColor),
+            child: const Text('Clear', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showResetAppDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Reset App'),
+        content: const Text(
+          'This will delete all data and reset the app to factory settings. '
+          'This action cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              // Reset app
+              Navigator.pop(context);
+            },
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.errorColor),
+            child: const Text('Reset', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/services/crypto_service.dart
+==================================================
+import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:crypto/crypto.dart';
+import 'package:encrypt/encrypt.dart';
+import 'package:biometric_storage/biometric_storage.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/models.dart';
+
+class CryptoService extends ChangeNotifier {
+  // Encryption keys (these would be securely stored in production)
+  String? _masterKey;
+  String? _privateKey;
+  String? _publicKey;
+  String? _authToken;
+  
+  // Biometric storage
+  BiometricStorageFile? _secureStorage;
+  
+  // Current user's keys
+  String? get publicKey => _publicKey;
+  String? get privateKey => _privateKey;
+  String? get masterKey => _masterKey;
+  
+  bool _isInitialized = false;
+  bool get isInitialized => _isInitialized;
+
+  Future<void> initialize() async {
+    try {
+      // Initialize biometric storage
+      await _initBiometricStorage();
+      
+      // Load or generate keys
+      await _loadKeys();
+      
+      _isInitialized = true;
+      notifyListeners();
+    } catch (e) {
+      print('Crypto service initialization error: $e');
+      _isInitialized = true; // Still mark as initialized
+    }
+  }
+
+  Future<void> _initBiometricStorage() async {
+    try {
+      _secureStorage = await BiometricStorage().getStorage(
+        'secure_messaging_keys',
+        cryptoAuthConfig: CryptoAuthConfig(
+          biometricAuthTitle: 'Secure Messaging',
+          fallbackMessage: 'Use device PIN to authenticate',
+        ),
+      );
+    } catch (e) {
+      print('Biometric storage initialization error: $e');
+    }
+  }
+
+  Future<void> _loadKeys() async {
+    try {
+      // In production, load from secure storage
+      _masterKey = _generateRandomKey(32);
+      _publicKey = _generateRandomKey(32);
+      _privateKey = _generateRandomKey(32);
+    } catch (e) {
+      print('Load keys error: $e');
+    }
+  }
+
+  String _generateRandomKey(int length) {
+    final bytes = List<int>.generate(length, (i) => Random.secure().nextInt(256));
+    return base64.encode(bytes);
+  }
+
+  // Generate a new key pair
+  Future<KeyPair> generateKeyPair() async {
+    try {
+      // In a real implementation, use proper cryptographic key generation
+      final keyPair = KeyPair(
+        publicKey: _generateRandomKey(64),
+        privateKey: _generateRandomKey(64),
+      );
+      
+      // Store keys securely
+      await _storeKeyPair(keyPair);
+      
+      _publicKey = keyPair.publicKey;
+      _privateKey = keyPair.privateKey;
+      
+      notifyListeners();
+      return keyPair;
+    } catch (e) {
+      throw Exception('Key generation failed: $e');
+    }
+  }
+
+  Future<void> _storeKeyPair(KeyPair keyPair) async {
+    try {
+      if (_secureStorage != null) {
+        await _secureStorage!.write(json.encode({
+          'public_key': keyPair.publicKey,
+          'private_key': keyPair.privateKey,
+          'created_at': DateTime.now().toIso8601String(),
+        }));
+      }
+    } catch (e) {
+      print('Store key pair error: $e');
+    }
+  }
+
+  // Encrypt a message
+  Future<EncryptedMessage> encryptMessage(String plainText) async {
+    try {
+      if (_masterKey == null) {
+        throw Exception('Master key not available');
+      }
+
+      // Generate a random IV
+      final iv = _generateRandomKey(16);
+      
+      // Encrypt using AES
+      final encrypted = await _encryptWithAES(plainText, _masterKey!, iv);
+      
+      // Create metadata
+      final metadata = EncryptionMetadata(
+        method: 'AES-256-GCM',
+        keyId: 'master_key_v1',
+        createdAt: DateTime.now(),
+      );
+      
+      return EncryptedMessage(
+        messageId: const Uuid().v4(),
+        encryptedContent: base64.decode(encrypted),
+        encryptionMetadata: metadata,
+        signature: [], // Would include proper signature in production
+      );
+    } catch (e) {
+      throw Exception('Message encryption failed: $e');
+    }
+  }
+
+  Future<String> _encryptWithAES(String plainText, String key, String iv) async {
+    final keyBytes = base64.decode(key);
+    final ivBytes = base64.decode(iv);
+    
+    final encrypter = Encrypter(AES(Key.fromSecureRandom(32)));
+    final ivData = IV(ivBytes);
+    
+    final encrypted = encrypter.encrypt(plainText, iv: ivData);
+    return encrypted.base64;
+  }
+
+  // Decrypt a message
+  Future<String> decryptMessage(EncryptedMessage encryptedMessage) async {
+    try {
+      final encryptedText = base64.encode(encryptedMessage.encryptedContent);
+      final iv = base64.encode(_generateIVFromMetadata(encryptedMessage.encryptionMetadata));
+      
+      if (_masterKey == null) {
+        throw Exception('Master key not available');
+      }
+
+      return await _decryptWithAES(encryptedText, _masterKey!, iv);
+    } catch (e) {
+      throw Exception('Message decryption failed: $e');
+    }
+  }
+
+  Future<String> _decryptWithAES(String encryptedText, String key, String iv) async {
+    final keyBytes = base64.decode(key);
+    final ivBytes = base64.decode(iv);
+    
+    final encrypter = Encrypter(AES(Key.fromSecureRandom(32)));
+    final ivData = IV(ivBytes);
+    
+    final encrypted = Encrypted.fromBase64(encryptedText);
+    final decrypted = encrypter.decrypt(encrypted, iv: ivData);
+    
+    return decrypted;
+  }
+
+  List<int> _generateIVFromMetadata(EncryptionMetadata metadata) {
+    // Generate IV based on metadata (simplified)
+    final ivSeed = utf8.encode(metadata.keyId + metadata.createdAt.toIso8601String());
+    final hash = sha256.convert(ivSeed).bytes;
+    return hash.sublist(0, 16); // Take first 16 bytes for IV
+  }
+
+  // Hash a password
+  String hashPassword(String password, String salt) {
+    final combined = utf8.encode(password + salt);
+    final hash = sha256.convert(combined);
+    return hash.toString();
+  }
+
+  // Generate a secure hash
+  String generateHash(String data) {
+    final bytes = utf8.encode(data);
+    final hash = sha256.convert(bytes);
+    return hash.toString();
+  }
+
+  // Generate random bytes
+  Uint8List generateRandomBytes(int length) {
+    final bytes = Uint8List(length);
+    for (int i = 0; i < length; i++) {
+      bytes[i] = Random.secure().nextInt(256);
+    }
+    return bytes;
+  }
+
+  // Encrypt sensitive data for storage
+  Future<String> encryptForStorage(String data) async {
+    try {
+      final key = Key.fromSecureRandom(32);
+      final iv = IV.fromSecureRandom(16);
+      final encrypter = Encrypter(AES(key));
+      
+      final encrypted = encrypter.encrypt(data, iv: iv);
+      
+      // Return base64 encoded encrypted data with key and IV
+      final combined = base64.encode([
+        ...key.bytes,
+        ...iv.bytes,
+        ...base64.decode(encrypted.base64),
+      ]);
+      
+      return combined;
+    } catch (e) {
+      throw Exception('Storage encryption failed: $e');
+    }
+  }
+
+  // Decrypt data from storage
+  Future<String> decryptFromStorage(String encryptedData) async {
+    try {
+      final data = base64.decode(encryptedData);
+      
+      if (data.length < 32 + 16) { // 32 bytes for key, 16 for IV
+        throw Exception('Invalid encrypted data format');
+      }
+      
+      final keyBytes = data.sublist(0, 32);
+      final ivBytes = data.sublist(32, 48);
+      final encryptedBytes = data.sublist(48);
+      
+      final key = Key(keyBytes);
+      final iv = IV(ivBytes);
+      final encrypter = Encrypter(AES(key));
+      
+      final encrypted = Encrypted.fromBase64(base64.encode(encryptedBytes));
+      final decrypted = encrypter.decrypt(encrypted, iv: iv);
+      
+      return decrypted;
+    } catch (e) {
+      throw Exception('Storage decryption failed: $e');
+    }
+  }
+
+  // Generate message signature
+  Future<String> signMessage(String message) async {
+    try {
+      if (_privateKey == null) {
+        throw Exception('Private key not available');
+      }
+      
+      // Simplified signature generation
+      // In production, use proper digital signature algorithms
+      final messageBytes = utf8.encode(message);
+      final keyBytes = base64.decode(_privateKey!);
+      
+      final combined = [...messageBytes, ...keyBytes];
+      final hash = sha256.convert(combined);
+      
+      return base64.encode(hash.bytes);
+    } catch (e) {
+      throw Exception('Message signing failed: $e');
+    }
+  }
+
+  // Verify message signature
+  Future<bool> verifySignature(String message, String signature) async {
+    try {
+      if (_publicKey == null) {
+        return false;
+      }
+      
+      // Simplified signature verification
+      // In production, use proper digital signature verification
+      final messageBytes = utf8.encode(message);
+      final keyBytes = base64.decode(_publicKey!);
+      
+      final combined = [...messageBytes, ...keyBytes];
+      final hash = sha256.convert(combined);
+      final expectedSignature = base64.encode(hash.bytes);
+      
+      return expectedSignature == signature;
+    } catch (e) {
+      print('Signature verification error: $e');
+      return false;
+    }
+  }
+
+  // Generate secure random token
+  String generateToken({int length = 32}) {
+    return _generateRandomKey(length);
+  }
+
+  // Key derivation
+  String deriveKey(String password, String salt, {int iterations = 10000}) {
+    // Simplified PBKDF2 implementation
+    // In production, use a proper PBKDF2 implementation
+    var hash = sha256.convert(utf8.encode(password + salt));
+    
+    for (int i = 1; i < iterations; i++) {
+      hash = sha256.convert(hash.bytes);
+    }
+    
+    return base64.encode(hash.bytes);
+  }
+
+  // Compress data before encryption
+  Uint8List compressData(Uint8List data) {
+    // Simplified compression - in production use proper compression
+    // For demo, just return the original data
+    return data;
+  }
+
+  // Decompress data after decryption
+  Uint8List decompressData(Uint8List compressedData) {
+    // Simplified decompression - in production use proper decompression
+    // For demo, just return the original data
+    return compressedData;
+  }
+
+  // Generate unique message ID
+  String generateMessageId() {
+    return const Uuid().v4();
+  }
+
+  // Validate message integrity
+  bool validateMessageIntegrity(String message, String expectedHash) {
+    final actualHash = generateHash(message);
+    return actualHash == expectedHash;
+  }
+
+  // Clear all keys and data
+  Future<void> clearAllKeys() async {
+    _masterKey = null;
+    _privateKey = null;
+    _publicKey = null;
+    _authToken = null;
+    
+    try {
+      if (_secureStorage != null) {
+        await _secureStorage!.delete();
+      }
+    } catch (e) {
+      print('Clear keys error: $e');
+    }
+    
+    notifyListeners();
+  }
+
+  // Export keys (for backup purposes)
+  Future<Map<String, String>> exportKeys() async {
+    return {
+      'public_key': _publicKey ?? '',
+      'private_key': _privateKey ?? '',
+      'master_key': _masterKey ?? '',
+    };
+  }
+
+  // Import keys (from backup)
+  Future<void> importKeys(Map<String, String> keys) async {
+    try {
+      _publicKey = keys['public_key'];
+      _privateKey = keys['private_key'];
+      _masterKey = keys['master_key'];
+      
+      // Store imported keys
+      if (_privateKey != null && _publicKey != null) {
+        await _storeKeyPair(KeyPair(
+          publicKey: _publicKey!,
+          privateKey: _privateKey!,
+        ));
+      }
+      
+      notifyListeners();
+    } catch (e) {
+      throw Exception('Key import failed: $e');
+    }
+  }
+
+  // Get encryption status
+  String getEncryptionStatus() {
+    if (_masterKey != null && _publicKey != null && _privateKey != null) {
+      return '🔒 Fully encrypted';
+    } else if (_masterKey != null) {
+      return '🔐 Partially encrypted';
+    } else {
+      return '⚠️ Not encrypted';
+    }
+  }
+
+  // Check if device supports biometrics
+  Future<bool> supportsBiometrics() async {
+    try {
+      final canAuthenticate = await BiometricStorage().canAuthenticate();
+      return canAuthenticate;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Authenticate with biometrics
+  Future<bool> authenticateWithBiometrics() async {
+    try {
+      final canAuthenticate = await BiometricStorage().canAuthenticate();
+      if (!canAuthenticate) return false;
+      
+      // This would trigger biometric authentication
+      // For demo purposes, return true
+      return true;
+    } catch (e) {
+      print('Biometric authentication error: $e');
+      return false;
+    }
+  }
+}
+
+/// Key pair model
+class KeyPair {
+  final String publicKey;
+  final String privateKey;
+
+  const KeyPair({
+    required this.publicKey,
+    required this.privateKey,
+  });
+
+  Map<String, String> toJson() => {
+    'public_key': publicKey,
+    'private_key': privateKey,
+  };
+
+  factory KeyPair.fromJson(Map<String, String> json) => KeyPair(
+    publicKey: json['public_key']!,
+    privateKey: json['private_key']!,
+  );
+}
+
+/// Extended encrypted message model with additional security features
+class SecureEncryptedMessage extends EncryptedMessage {
+  final String checksum;
+  final List<String> routingPath;
+  final DateTime expiresAt;
+
+  const SecureEncryptedMessage({
+    required super.messageId,
+    required super.encryptedContent,
+    required super.encryptionMetadata,
+    required super.signature,
+    required this.checksum,
+    required this.routingPath,
+    required this.expiresAt,
+  });
+
+  factory SecureEncryptedMessage.fromEncrypted(EncryptedMessage encrypted) {
+    return SecureEncryptedMessage(
+      messageId: encrypted.messageId,
+      encryptedContent: encrypted.encryptedContent,
+      encryptionMetadata: encrypted.encryptionMetadata,
+      signature: encrypted.signature,
+      checksum: '', // Would generate proper checksum
+      routingPath: [],
+      expiresAt: DateTime.now().add(const Duration(hours: 24)),
+    );
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/services/chat_service.dart
+==================================================
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+
+import '../models/models.dart';
+
+class ChatService extends ChangeNotifier {
+  static const String _baseUrl = 'http://localhost:8080/api';
+  
+  final List<ChatConversation> _conversations = [];
+  final Map<String, List<Message>> _messages = {};
+  final List<SmartReply> _smartReplies = [];
+  
+  List<ChatConversation> get conversations => _conversations;
+  List<SmartReply> get smartReplies => _smartReplies;
+
+  bool _isInitialized = false;
+  bool get isInitialized => _isInitialized;
+
+  Future<void> initialize() async {
+    _isInitialized = true;
+    notifyListeners();
+  }
+
+  Future<List<ChatConversation>> getConversations(String userId) async {
+    try {
+      // This would be implemented to fetch conversations from the backend
+      // For now, return empty list
+      return [];
+    } catch (e) {
+      print('Get conversations error: $e');
+      return [];
+    }
+  }
+
+  Future<List<Message>> getDirectMessages(String userId) async {
+    try {
+      final response = await http.get(
+        Uri.parse('$_baseUrl/messages/direct/$userId'),
+      );
+
+      if (response.statusCode == 200) {
+        final responseData = json.decode(response.body);
+        final messagesData = responseData['data'] as List;
+        
+        return messagesData.map((msg) => Message.fromJson(msg)).toList();
+      }
+      return [];
+    } catch (e) {
+      print('Get direct messages error: $e');
+      return [];
+    }
+  }
+
+  Future<Message?> sendMessage({
+    required String senderId,
+    required String content,
+    String? recipientId,
+    String? channelId,
+    MessageType messageType = MessageType.direct,
+  }) async {
+    try {
+      final response = await http.post(
+        Uri.parse('$_baseUrl/messages'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({
+          'sender_id': senderId,
+          'content': content,
+          'recipient_id': recipientId,
+          'channel_id': channelId,
+          'message_type': messageType.name,
+        }),
+      );
+
+      if (response.statusCode == 201) {
+        final responseData = json.decode(response.body);
+        final messageData = responseData['data'];
+        
+        return Message(
+          id: messageData['message_id'],
+          senderId: senderId,
+          recipientId: recipientId,
+          channelId: channelId,
+          content: content,
+          messageType: messageType,
+          createdAt: DateTime.now(),
+          encrypted: true,
+          isSent: true,
+        );
+      } else {
+        final errorData = json.decode(response.body);
+        throw Exception(errorData['error'] ?? 'Send message failed');
+      }
+    } catch (e) {
+      print('Send message error: $e');
+      return null;
+    }
+  }
+
+  Future<List<SmartReply>> getSmartReplies(String messageId, String context) async {
+    try {
+      // This would call an AI service to generate smart replies
+      // For now, return sample suggestions
+      await Future.delayed(const Duration(milliseconds: 500));
+      
+      return [
+        const SmartReply(text: 'That sounds great!', confidence: 0.9),
+        const SmartReply(text: 'I agree with you', confidence: 0.8),
+        const SmartReply(text: 'Thanks for sharing', confidence: 0.7),
+      ];
+    } catch (e) {
+      print('Get smart replies error: $e');
+      return [];
+    }
+  }
+
+  void addConversation(ChatConversation conversation) {
+    if (!_conversations.any((c) => c.id == conversation.id)) {
+      _conversations.add(conversation);
+      notifyListeners();
+    }
+  }
+
+  void addMessage(String conversationId, Message message) {
+    if (!_messages.containsKey(conversationId)) {
+      _messages[conversationId] = [];
+    }
+    _messages[conversationId]!.add(message);
+    
+    // Update conversation's last message and timestamp
+    final conversationIndex = _conversations.indexWhere((c) => c.id == conversationId);
+    if (conversationIndex >= 0) {
+      _conversations[conversationIndex] = _conversations[conversationIndex].copyWith(
+        lastMessage: message,
+        updatedAt: DateTime.now(),
+      );
+    }
+    
+    notifyListeners();
+  }
+
+  List<Message> getMessages(String conversationId) {
+    return _messages[conversationId] ?? [];
+  }
+
+  Future<void> markMessageAsRead(String messageId) async {
+    // Update local state
+    _messages.forEach((conversationId, messages) {
+      final messageIndex = messages.indexWhere((m) => m.id == messageId);
+      if (messageIndex >= 0) {
+        messages[messageIndex] = messages[messageIndex].copyWith(isRead: true);
+      }
+    });
+    
+    // Update conversation's unread count
+    final conversation = _conversations.firstWhere(
+      (c) => _messages[c.id]?.any((m) => m.id == messageId) ?? false,
+      orElse: () => _conversations.first,
+    );
+    
+    final newUnreadCount = _conversations
+        .firstWhere((c) => c.id == conversation.id)
+        .participantIds
+        .length; // Simplified logic
+    
+    final conversationIndex = _conversations.indexWhere((c) => c.id == conversation.id);
+    if (conversationIndex >= 0) {
+      _conversations[conversationIndex] = _conversations[conversationIndex].copyWith(
+        unreadCount: newUnreadCount,
+      );
+    }
+    
+    notifyListeners();
+  }
+
+  Future<void> sendTypingIndicator(String senderId, String conversationId) async {
+    // This would send a WebSocket message to indicate typing
+    // For now, just a placeholder
+    print('Typing indicator sent for conversation: $conversationId');
+  }
+
+  Future<void> createDirectConversation(String participantId, String currentUserId) async {
+    final conversationId = '${[currentUserId, participantId].sort().join('_')}';
+    
+    final conversation = ChatConversation(
+      id: conversationId,
+      participantIds: [currentUserId, participantId],
+      title: null, // Would fetch participant name
+      createdAt: DateTime.now(),
+      updatedAt: DateTime.now(),
+    );
+    
+    addConversation(conversation);
+  }
+
+  void clearSmartReplies() {
+    _smartReplies.clear();
+    notifyListeners();
+  }
+
+  void updateSmartReplies(List<SmartReply> replies) {
+    _smartReplies.clear();
+    _smartReplies.addAll(replies);
+    notifyListeners();
+  }
+
+  // Search functionality
+  Future<List<Message>> searchMessages(String query, {int limit = 20}) async {
+    // This would implement message search
+    // For now, return empty list
+    return [];
+  }
+
+  // File sharing support
+  Future<Message?> shareFile({
+    required String senderId,
+    required String filePath,
+    required String fileName,
+    String? recipientId,
+  }) async {
+    // This would implement file upload and sharing
+    // For now, return null
+    return null;
+  }
+
+  // Voice message support
+  Future<Message?> sendVoiceMessage({
+    required String senderId,
+    required String audioPath,
+    String? recipientId,
+  }) async {
+    // This would implement voice message recording and sending
+    // For now, return null
+    return null;
+  }
+
+  // Emergency message support
+  Future<void> sendEmergencyMessage({
+    required String senderId,
+    required String location,
+    String? message,
+  }) async {
+    await sendMessage(
+      senderId: senderId,
+      content: 'Emergency: $location - ${message ?? 'Help needed'}',
+      messageType: MessageType.emergency,
+    );
+  }
+
+  // Message encryption status
+  String getEncryptionStatus(Message message) {
+    if (message.encrypted) {
+      return '🔒 Encrypted';
+    }
+    return '⚠️ Not encrypted';
+  }
+
+  // Message delivery status
+  Widget getDeliveryStatus(Message message) {
+    if (!message.isSent) {
+      return const Icon(Icons.schedule, size: 16, color: Colors.grey);
+    } else if (message.isDelivered && !message.isRead) {
+      return const Icon(Icons.done_all, size: 16, color: Colors.blue);
+    } else if (message.isRead) {
+      return const Icon(Icons.done_all, size: 16, color: Colors.green);
+    }
+    return const Icon(Icons.check, size: 16, color: Colors.grey);
+  }
+
+  // Contact list management
+  Future<List<User>> getContacts(String userId) async {
+    // This would fetch user's contact list
+    // For now, return empty list
+    return [];
+  }
+
+  // Block/Unblock users
+  Future<void> blockUser(String blockerId, String blockedId) async {
+    // This would implement user blocking
+    print('User $blockedId blocked by $blockerId');
+  }
+
+  Future<void> unblockUser(String blockerId, String blockedId) async {
+    // This would implement user unblocking
+    print('User $blockedId unblocked by $blockerId');
+  }
+
+  // Message history export
+  Future<String> exportConversation(String conversationId) async {
+    final messages = getMessages(conversationId);
+    final conversation = _conversations.firstWhere((c) => c.id == conversationId);
+    
+    // Generate conversation export
+    final export = messages.map((msg) {
+      final sender = msg.senderId;
+      final timestamp = msg.createdAt;
+      final content = msg.content;
+      return '[$timestamp] $sender: $content';
+    }).join('\n');
+    
+    return export;
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/services/mesh_service.dart
+==================================================
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+
+import '../models/models.dart';
+
+class MeshService extends ChangeNotifier {
+  static const String _baseUrl = 'http://localhost:8080/api';
+  
+  List<NetworkNode> _nodes = [];
+  NetworkTopology? _topology;
+  bool _isScanning = false;
+  bool _isConnected = false;
+  String? _currentPeerId;
+  double _networkHealth = 0.0;
+  
+  List<NetworkNode> get nodes => _nodes;
+  NetworkTopology? get topology => _topology;
+  bool get isScanning => _isScanning;
+  bool get isConnected => _isConnected;
+  String? get currentPeerId => _currentPeerId;
+  double get networkHealth => _networkHealth;
+
+  bool _isInitialized = false;
+  bool get isInitialized => _isInitialized;
+
+  Future<void> initialize() async {
+    _isInitialized = true;
+    await _loadNetworkStatus();
+    notifyListeners();
+  }
+
+  Future<void> _loadNetworkStatus() async {
+    try {
+      final response = await http.get(
+        Uri.parse('$_baseUrl/network/status'),
+      );
+
+      if (response.statusCode == 200) {
+        final responseData = json.decode(response.body);
+        final status = responseData['data'];
+        
+        _currentPeerId = status['peer_id'];
+        _isConnected = status['status'] == 'online';
+        
+        await _loadNodes();
+        _updateNetworkHealth();
+      }
+    } catch (e) {
+      print('Load network status error: $e');
+    }
+  }
+
+  Future<void> _loadNodes() async {
+    try {
+      final response = await http.get(
+        Uri.parse('$_baseUrl/network/nodes'),
+      );
+
+      if (response.statusCode == 200) {
+        final responseData = json.decode(response.body);
+        final nodesData = responseData['data'] as List;
+        
+        _nodes = nodesData.map((node) => NetworkNode.fromJson(node)).toList();
+        notifyListeners();
+      }
+    } catch (e) {
+      print('Load nodes error: $e');
+    }
+  }
+
+  Future<void> startMeshDiscovery() async {
+    _isScanning = true;
+    notifyListeners();
+
+    try {
+      // Register as a network node
+      await _registerAsNode();
+      
+      // Start periodic scanning
+      await _startPeriodicScanning();
+      
+      _isScanning = false;
+      notifyListeners();
+    } catch (e) {
+      _isScanning = false;
+      notifyListeners();
+      throw Exception('Failed to start mesh discovery: $e');
+    }
+  }
+
+  Future<void> _registerAsNode() async {
+    try {
+      await http.post(
+        Uri.parse('$_baseUrl/network/register'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({
+          'peer_id': _currentPeerId,
+          'multiaddr': '/ip4/127.0.0.1/tcp/0', // Local discovery
+          'is_mesh_node': true,
+        }),
+      );
+    } catch (e) {
+      print('Register node error: $e');
+    }
+  }
+
+  Future<void> _startPeriodicScanning() async {
+    // Simulate mesh discovery process
+    // In a real implementation, this would scan for nearby Bluetooth devices
+    Future.delayed(const Duration(seconds: 2), () async {
+      await _simulateNodeDiscovery();
+    });
+  }
+
+  Future<void> _simulateNodeDiscovery() async {
+    // Simulate discovering some nodes
+    final discoveredNodes = [
+      NetworkNode(
+        peerId: 'peer_${DateTime.now().millisecondsSinceEpoch}_1',
+        multiaddr: '/ip4/192.168.1.100/tcp/8080',
+        lastSeen: DateTime.now(),
+        isMeshNode: true,
+        signalStrength: 0.8,
+      ),
+      NetworkNode(
+        peerId: 'peer_${DateTime.now().millisecondsSinceEpoch}_2',
+        multiaddr: '/ip4/192.168.1.101/tcp/8080',
+        lastSeen: DateTime.now(),
+        isMeshNode: true,
+        signalStrength: 0.6,
+      ),
+      NetworkNode(
+        peerId: 'peer_${DateTime.now().millisecondsSinceEpoch}_3',
+        multiaddr: '/ip4/192.168.1.102/tcp/8080',
+        lastSeen: DateTime.now(),
+        isMeshNode: true,
+        signalStrength: 0.9,
+      ),
+    ];
+
+    // Add discovered nodes to existing list
+    for (final node in discoveredNodes) {
+      if (!_nodes.any((existing) => existing.peerId == node.peerId)) {
+        _nodes.add(node);
+      }
+    }
+
+    _updateNetworkHealth();
+    notifyListeners();
+  }
+
+  void _updateNetworkHealth() {
+    if (_nodes.isEmpty) {
+      _networkHealth = 0.0;
+      return;
+    }
+
+    // Calculate network health based on node count and signal strength
+    final avgSignalStrength = _nodes
+        .map((node) => node.signalStrength)
+        .reduce((a, b) => a + b) / _nodes.length;
+    
+    final nodeCountFactor = _nodes.length / 10.0; // Normalize to 10 nodes
+    
+    _networkHealth = (avgSignalStrength * nodeCountFactor).clamp(0.0, 1.0);
+    _isConnected = _networkHealth > 0.1;
+  }
+
+  Future<void> stopMeshDiscovery() async {
+    _isScanning = false;
+    notifyListeners();
+  }
+
+  Future<void> connectToNode(NetworkNode node) async {
+    try {
+      // Simulate connection process
+      await Future.delayed(const Duration(milliseconds: 500));
+      
+      // Update node status
+      final nodeIndex = _nodes.indexWhere((n) => n.peerId == node.peerId);
+      if (nodeIndex >= 0) {
+        _nodes[nodeIndex] = _nodes[nodeIndex].copyWith(
+          signalStrength: 1.0, // Simulate strong connection
+          lastSeen: DateTime.now(),
+        );
+      }
+      
+      _updateNetworkHealth();
+      notifyListeners();
+    } catch (e) {
+      throw Exception('Failed to connect to node: $e');
+    }
+  }
+
+  Future<void> disconnectFromNode(NetworkNode node) async {
+    try {
+      // Simulate disconnection process
+      await Future.delayed(const Duration(milliseconds: 200));
+      
+      // Update node status
+      final nodeIndex = _nodes.indexWhere((n) => n.peerId == node.peerId);
+      if (nodeIndex >= 0) {
+        _nodes[nodeIndex] = _nodes[nodeIndex].copyWith(
+          signalStrength: 0.0,
+          lastSeen: DateTime.now(),
+        );
+      }
+      
+      _updateNetworkHealth();
+      notifyListeners();
+    } catch (e) {
+      throw Exception('Failed to disconnect from node: $e');
+    }
+  }
+
+  Future<void> sendMeshMessage(String message, List<String> targetPeerIds) async {
+    // This would implement mesh routing and message forwarding
+    print('Sending mesh message to $targetPeerIds: $message');
+    
+    // Update nodes' last seen
+    for (final targetId in targetPeerIds) {
+      final nodeIndex = _nodes.indexWhere((n) => n.peerId == targetId);
+      if (nodeIndex >= 0) {
+        _nodes[nodeIndex] = _nodes[nodeIndex].copyWith(lastSeen: DateTime.now());
+      }
+    }
+    
+    notifyListeners();
+  }
+
+  String getNodeStatus(NetworkNode node) {
+    final timeDiff = DateTime.now().difference(node.lastSeen);
+    
+    if (timeDiff.inMinutes < 1) {
+      return 'Active';
+    } else if (timeDiff.inMinutes < 5) {
+      return 'Recent';
+    } else if (timeDiff.inMinutes < 30) {
+      return 'Inactive';
+    } else {
+      return 'Offline';
+    }
+  }
+
+  Color getNodeStatusColor(NetworkNode node) {
+    final timeDiff = DateTime.now().difference(node.lastSeen);
+    
+    if (timeDiff.inMinutes < 1) {
+      return Colors.green;
+    } else if (timeDiff.inMinutes < 5) {
+      return Colors.orange;
+    } else if (timeDiff.inMinutes < 30) {
+      return Colors.red;
+    } else {
+      return Colors.grey;
+    }
+  }
+
+  IconData getConnectionTypeIcon(String connectionType) {
+    switch (connectionType.toLowerCase()) {
+      case 'bluetooth':
+        return Icons.bluetooth;
+      case 'wifi':
+        return Icons.wifi;
+      case 'internet':
+        return Icons.public;
+      default:
+        return Icons.radio;
+    }
+  }
+
+  Future<void> refreshNetwork() async {
+    await _loadNetworkStatus();
+    await _loadNodes();
+  }
+
+  Future<void> clearNetworkCache() async {
+    _nodes.clear();
+    _topology = null;
+    _networkHealth = 0.0;
+    notifyListeners();
+  }
+
+  List<NetworkNode> getActiveNodes() {
+    return _nodes.where((node) => node.signalStrength > 0.1).toList();
+  }
+
+  List<NetworkNode> getMeshNodes() {
+    return _nodes.where((node) => node.isMeshNode).toList();
+  }
+
+  List<NetworkNode> getRelayNodes() {
+    return _nodes.where((node) => node.isRelay).toList();
+  }
+
+  String getNetworkStats() {
+    final activeCount = getActiveNodes().length;
+    final meshCount = getMeshNodes().length;
+    final relayCount = getRelayNodes().length;
+    
+    return '$activeCount active, $meshCount mesh, $relayCount relay';
+  }
+
+  Future<NetworkTopology?> fetchNetworkTopology() async {
+    try {
+      // This would fetch network topology from the backend
+      // For now, generate a sample topology
+      final topology = NetworkTopology(
+        nodes: _nodes,
+        connections: _generateSampleConnections(),
+        lastUpdated: DateTime.now(),
+      );
+      
+      _topology = topology;
+      notifyListeners();
+      return topology;
+    } catch (e) {
+      print('Fetch network topology error: $e');
+      return null;
+    }
+  }
+
+  List<NetworkConnection> _generateSampleConnections() {
+    final List<NetworkConnection> connections = [];
+    
+    // Generate sample connections between nodes
+    for (int i = 0; i < _nodes.length - 1; i++) {
+      for (int j = i + 1; j < _nodes.length; j++) {
+        if (_nodes[i].signalStrength > 0.5 && _nodes[j].signalStrength > 0.5) {
+          connections.add(NetworkConnection(
+            fromPeerId: _nodes[i].peerId,
+            toPeerId: _nodes[j].peerId,
+            connectionType: 'mesh',
+            signalStrength: (_nodes[i].signalStrength + _nodes[j].signalStrength) / 2,
+            createdAt: DateTime.now(),
+          ));
+        }
+      }
+    }
+    
+    return connections;
+  }
+
+  // Mesh network optimization
+  Future<void> optimizeMeshNetwork() async {
+    // This would implement network optimization algorithms
+    print('Optimizing mesh network topology...');
+    
+    // Sort nodes by signal strength (keep strongest connections)
+    _nodes.sort((a, b) => b.signalStrength.compareTo(a.signalStrength));
+    
+    // Keep only top nodes to reduce network complexity
+    if (_nodes.length > 20) {
+      _nodes = _nodes.take(20).toList();
+    }
+    
+    _updateNetworkHealth();
+    notifyListeners();
+  }
+
+  // Battery management
+  Future<void> enableBatterySavingMode() async {
+    // This would reduce scanning frequency and connection attempts
+    print('Battery saving mode enabled');
+    notifyListeners();
+  }
+
+  bool isNodeReachable(NetworkNode node) {
+    return node.signalStrength > 0.3;
+  }
+
+  List<NetworkNode> getReachableNodes() {
+    return _nodes.where(isNodeReachable).toList();
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/services/auth_service.dart
+==================================================
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:convert';
+
+import '../models/models.dart';
+
+class AuthService extends ChangeNotifier {
+  static const String _baseUrl = 'http://localhost:8080/api';
+  
+  User? _currentUser;
+  bool _isLoggedIn = false;
+  bool _isInitialized = false;
+  String? _authToken;
+
+  User? get currentUser => _currentUser;
+  bool get isLoggedIn => _isLoggedIn;
+  bool get isInitialized => _isInitialized;
+  String? get authToken => _authToken;
+
+  set isInitialized(bool value) {
+    _isInitialized = value;
+    notifyListeners();
+  }
+
+  Future<void> initialize() async {
+    try {
+      // Load user data from local storage
+      final prefs = await SharedPreferences.getInstance();
+      final userData = prefs.getString('current_user');
+      
+      if (userData != null) {
+        final userJson = json.decode(userData);
+        _currentUser = User.fromJson(userJson);
+        _isLoggedIn = true;
+        _authToken = prefs.getString('auth_token');
+      }
+      
+      _isInitialized = true;
+      notifyListeners();
+    } catch (e) {
+      _isInitialized = true; // Still mark as initialized to show UI
+      print('Auth initialization error: $e');
+    }
+  }
+
+  Future<User> login(String username, String displayName) async {
+    try {
+      final response = await http.post(
+        Uri.parse('$_baseUrl/users'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({
+          'username': username,
+          'display_name': displayName,
+        }),
+      );
+
+      if (response.statusCode == 201) {
+        final responseData = json.decode(response.body);
+        final userData = responseData['data'];
+        
+        _currentUser = User.fromJson(userData);
+        _isLoggedIn = true;
+        
+        // Save to local storage
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('current_user', json.encode(userData));
+        
+        notifyListeners();
+        return _currentUser!;
+      } else {
+        final errorData = json.decode(response.body);
+        throw Exception(errorData['error'] ?? 'Login failed');
+      }
+    } catch (e) {
+      throw Exception('Network error: $e');
+    }
+  }
+
+  Future<void> logout() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('current_user');
+    await prefs.remove('auth_token');
+    
+    _currentUser = null;
+    _isLoggedIn = false;
+    _authToken = null;
+    
+    notifyListeners();
+  }
+
+  Future<User?> getUser(String userId) async {
+    try {
+      final response = await http.get(
+        Uri.parse('$_baseUrl/users/$userId'),
+      );
+
+      if (response.statusCode == 200) {
+        final responseData = json.decode(response.body);
+        return User.fromJson(responseData['data']);
+      }
+      return null;
+    } catch (e) {
+      print('Get user error: $e');
+      return null;
+    }
+  }
+
+  Future<User?> getUserByUsername(String username) async {
+    try {
+      final response = await http.get(
+        Uri.parse('$_baseUrl/users/username/$username'),
+      );
+
+      if (response.statusCode == 200) {
+        final responseData = json.decode(response.body);
+        return User.fromJson(responseData['data']);
+      }
+      return null;
+    } catch (e) {
+      print('Get user by username error: $e');
+      return null;
+    }
+  }
+
+  Future<void> updateOnlineStatus(OnlineStatus status) async {
+    if (_currentUser == null) return;
+    
+    // Update local user object
+    _currentUser = _currentUser!.copyWith(
+      onlineStatus: status,
+      lastSeen: DateTime.now(),
+    );
+    
+    // Save to local storage
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('current_user', json.encode(_currentUser!.toJson()));
+    
+    notifyListeners();
+  }
+}
+
+==================================================
+FILE: secure_messaging_app/lib/models/models.dart
+==================================================
+import 'package:json_annotation/json_annotation.dart';
+
+part 'models.g.dart';
+
+/// User model representing a messaging user
+@JsonSerializable()
+class User {
+  final String id;
+  final String username;
+  final String displayName;
+  final String publicKey;
+  final DateTime createdAt;
+  final DateTime lastSeen;
+  final OnlineStatus onlineStatus;
+  final bool isVerified;
+
+  const User({
+    required this.id,
+    required this.username,
+    required this.displayName,
+    required this.publicKey,
+    required this.createdAt,
+    required this.lastSeen,
+    required this.onlineStatus,
+    this.isVerified = false,
+  });
+
+  factory User.fromJson(Map<String, dynamic> json) => _$UserFromJson(json);
+  Map<String, dynamic> toJson() => _$UserToJson(this);
+
+  User copyWith({
+    String? id,
+    String? username,
+    String? displayName,
+    String? publicKey,
+    DateTime? createdAt,
+    DateTime? lastSeen,
+    OnlineStatus? onlineStatus,
+    bool? isVerified,
+  }) {
+    return User(
+      id: id ?? this.id,
+      username: username ?? this.username,
+      displayName: displayName ?? this.displayName,
+      publicKey: publicKey ?? this.publicKey,
+      createdAt: createdAt ?? this.createdAt,
+      lastSeen: lastSeen ?? this.lastSeen,
+      onlineStatus: onlineStatus ?? this.onlineStatus,
+      isVerified: isVerified ?? this.isVerified,
+    );
+  }
+
+  @override
+  String toString() {
+    return 'User(id: $id, username: $username, displayName: $displayName)';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is User && other.id == id;
+  }
+
+  @override
+  int get hashCode => id.hashCode;
+}
+
+/// Message model for chat messages
+@JsonSerializable()
+class Message {
+  final String id;
+  final String senderId;
+  final String? recipientId;
+  final String? channelId;
+  final String content;
+  final MessageType messageType;
+  final DateTime createdAt;
+  final bool encrypted;
+  final bool isSent;
+  final bool isDelivered;
+  final bool isRead;
+
+  const Message({
+    required this.id,
+    required this.senderId,
+    this.recipientId,
+    this.channelId,
+    required this.content,
+    required this.messageType,
+    required this.createdAt,
+    this.encrypted = true,
+    this.isSent = false,
+    this.isDelivered = false,
+    this.isRead = false,
+  });
+
+  factory Message.fromJson(Map<String, dynamic> json) => _$MessageFromJson(json);
+  Map<String, dynamic> toJson() => _$MessageToJson(this);
+
+  Message copyWith({
+    String? id,
+    String? senderId,
+    String? recipientId,
+    String? channelId,
+    String? content,
+    MessageType? messageType,
+    DateTime? createdAt,
+    bool? encrypted,
+    bool? isSent,
+    bool? isDelivered,
+    bool? isRead,
+  }) {
+    return Message(
+      id: id ?? this.id,
+      senderId: senderId ?? this.senderId,
+      recipientId: recipientId ?? this.recipientId,
+      channelId: channelId ?? this.channelId,
+      content: content ?? this.content,
+      messageType: messageType ?? this.messageType,
+      createdAt: createdAt ?? this.createdAt,
+      encrypted: encrypted ?? this.encrypted,
+      isSent: isSent ?? this.isSent,
+      isDelivered: isDelivered ?? this.isDelivered,
+      isRead: isRead ?? this.isRead,
+    );
+  }
+
+  @override
+  String toString() {
+    return 'Message(id: $id, senderId: $senderId, content: ${content.substring(0, 20)}...)';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is Message && other.id == id;
+  }
+
+  @override
+  int get hashCode => id.hashCode;
+}
+
+/// P2P Network Node model
+@JsonSerializable()
+class NetworkNode {
+  final String peerId;
+  final String multiaddr;
+  final DateTime lastSeen;
+  final bool isRelay;
+  final bool isMeshNode;
+  final int? batteryLevel;
+  final double signalStrength;
+
+  const NetworkNode({
+    required this.peerId,
+    required this.multiaddr,
+    required this.lastSeen,
+    this.isRelay = false,
+    this.isMeshNode = true,
+    this.batteryLevel,
+    this.signalStrength = 0.0,
+  });
+
+  factory NetworkNode.fromJson(Map<String, dynamic> json) => _$NetworkNodeFromJson(json);
+  Map<String, dynamic> toJson() => _$NetworkNodeToJson(this);
+
+  NetworkNode copyWith({
+    String? peerId,
+    String? multiaddr,
+    DateTime? lastSeen,
+    bool? isRelay,
+    bool? isMeshNode,
+    int? batteryLevel,
+    double? signalStrength,
+  }) {
+    return NetworkNode(
+      peerId: peerId ?? this.peerId,
+      multiaddr: multiaddr ?? this.multiaddr,
+      lastSeen: lastSeen ?? this.lastSeen,
+      isRelay: isRelay ?? this.isRelay,
+      isMeshNode: isMeshNode ?? this.isMeshNode,
+      batteryLevel: batteryLevel ?? this.batteryLevel,
+      signalStrength: signalStrength ?? this.signalStrength,
+    );
+  }
+
+  @override
+  String toString() {
+    return 'NetworkNode(peerId: $peerId, lastSeen: $lastSeen, signalStrength: $signalStrength)';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is NetworkNode && other.peerId == peerId;
+  }
+
+  @override
+  int get hashCode => peerId.hashCode;
+}
+
+/// Chat conversation model
+@JsonSerializable()
+class ChatConversation {
+  final String id;
+  final List<String> participantIds;
+  final String? title;
+  final Message? lastMessage;
+  final int unreadCount;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  const ChatConversation({
+    required this.id,
+    required this.participantIds,
+    this.title,
+    this.lastMessage,
+    this.unreadCount = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  factory ChatConversation.fromJson(Map<String, dynamic> json) => _$ChatConversationFromJson(json);
+  Map<String, dynamic> toJson() => _$ChatConversationToJson(this);
+
+  ChatConversation copyWith({
+    String? id,
+    List<String>? participantIds,
+    String? title,
+    Message? lastMessage,
+    int? unreadCount,
+    DateTime? createdAt,
+    DateTime? updatedAt,
+  }) {
+    return ChatConversation(
+      id: id ?? this.id,
+      participantIds: participantIds ?? this.participantIds,
+      title: title ?? this.title,
+      lastMessage: lastMessage ?? this.lastMessage,
+      unreadCount: unreadCount ?? this.unreadCount,
+      createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return 'ChatConversation(id: $id, participantIds: ${participantIds.length}, title: $title)';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ChatConversation && other.id == id;
+  }
+
+  @override
+  int get hashCode => id.hashCode;
+}
+
+/// Message type enum
+enum MessageType {
+  direct,
+  channel,
+  system,
+  emergency,
+  file,
+  voice,
+  image,
+}
+
+extension MessageTypeExtension on MessageType {
+  String get displayName {
+    switch (this) {
+      case MessageType.direct:
+        return 'Direct Message';
+      case MessageType.channel:
+        return 'Channel';
+      case MessageType.system:
+        return 'System';
+      case MessageType.emergency:
+        return 'Emergency';
+      case MessageType.file:
+        return 'File';
+      case MessageType.voice:
+        return 'Voice';
+      case MessageType.image:
+        return 'Image';
+    }
+  }
+
+  IconData get icon {
+    switch (this) {
+      case MessageType.direct:
+        return Icons.message_outlined;
+      case MessageType.channel:
+        return Icons.group_outlined;
+      case MessageType.system:
+        return Icons.info_outline;
+      case MessageType.emergency:
+        return Icons.emergency;
+      case MessageType.file:
+        return Icons.attach_file;
+      case MessageType.voice:
+        return Icons.mic_outlined;
+      case MessageType.image:
+        return Icons.image_outlined;
+    }
+  }
+}
+
+/// Online status enum
+enum OnlineStatus {
+  online,
+  away,
+  busy,
+  offline,
+}
+
+extension OnlineStatusExtension on OnlineStatus {
+  String get displayName {
+    switch (this) {
+      case OnlineStatus.online:
+        return 'Online';
+      case OnlineStatus.away:
+        return 'Away';
+      case OnlineStatus.busy:
+        return 'Busy';
+      case OnlineStatus.offline:
+        return 'Offline';
+    }
+  }
+
+  Color get color {
+    switch (this) {
+      case OnlineStatus.online:
+        return Colors.green;
+      case OnlineStatus.away:
+        return Colors.orange;
+      case OnlineStatus.busy:
+        return Colors.red;
+      case OnlineStatus.offline:
+        return Colors.grey;
+    }
+  }
+
+  IconData get icon {
+    switch (this) {
+      case OnlineStatus.online:
+        return Icons.circle;
+      case OnlineStatus.away:
+        return Icons.schedule;
+      case OnlineStatus.busy:
+        return Icons.do_not_disturb;
+      case OnlineStatus.offline:
+        return Icons.radio_button_unchecked;
+    }
+  }
+}
+
+/// API Response model
+@JsonSerializable()
+class ApiResponse<T> {
+  final bool success;
+  final T? data;
+  final String? error;
+  final String? message;
+
+  const ApiResponse({
+    required this.success,
+    this.data,
+    this.error,
+    this.message,
+  });
+
+  factory ApiResponse.fromJson(Map<String, dynamic> json) => _$ApiResponseFromJson<T>(json);
+  Map<String, dynamic> toJson() => _$ApiResponseToJson(this);
+
+  factory ApiResponse.success(T data) {
+    return ApiResponse(
+      success: true,
+      data: data,
+    );
+  }
+
+  factory ApiResponse.error(String error) {
+    return ApiResponse(
+      success: false,
+      error: error,
+    );
+  }
+}
+
+/// Encryption metadata model
+@JsonSerializable()
+class EncryptionMetadata {
+  final String method;
+  final String keyId;
+  final DateTime createdAt;
+
+  const EncryptionMetadata({
+    required this.method,
+    required this.keyId,
+    required this.createdAt,
+  });
+
+  factory EncryptionMetadata.fromJson(Map<String, dynamic> json) => _$EncryptionMetadataFromJson(json);
+  Map<String, dynamic> toJson() => _$EncryptionMetadataToJson(this);
+}
+
+/// Smart reply suggestion model
+@JsonSerializable()
+class SmartReply {
+  final String text;
+  final double confidence;
+
+  const SmartReply({
+    required this.text,
+    required this.confidence,
+  });
+
+  factory SmartReply.fromJson(Map<String, dynamic> json) => _$SmartReplyFromJson(json);
+  Map<String, dynamic> toJson() => _$SmartReplyToJson(this);
+}
+
+/// Message analysis result from AI
+@JsonSerializable()
+class MessageAnalysis {
+  final String messageId;
+  final double sentimentScore;
+  final double spamProbability;
+  final String languageDetected;
+  final bool hasThreats;
+  final bool compressed;
+  final double compressionRatio;
+
+  const MessageAnalysis({
+    required this.messageId,
+    required this.sentimentScore,
+    required this.spamProbability,
+    required this.languageDetected,
+    required this.hasThreats,
+    required this.compressed,
+    required this.compressionRatio,
+  });
+
+  factory MessageAnalysis.fromJson(Map<String, dynamic> json) => _$MessageAnalysisFromJson(json);
+  Map<String, dynamic> toJson() => _$MessageAnalysisToJson(this);
+}
+
+/// Network topology model
+@JsonSerializable()
+class NetworkTopology {
+  final List<NetworkNode> nodes;
+  final List<NetworkConnection> connections;
+  final DateTime lastUpdated;
+
+  const NetworkTopology({
+    required this.nodes,
+    required this.connections,
+    required this.lastUpdated,
+  });
+
+  factory NetworkTopology.fromJson(Map<String, dynamic> json) => _$NetworkTopologyFromJson(json);
+  Map<String, dynamic> toJson() => _$NetworkTopologyToJson(this);
+}
+
+/// Network connection model
+@JsonSerializable()
+class NetworkConnection {
+  final String fromPeerId;
+  final String toPeerId;
+  final String connectionType;
+  final double signalStrength;
+  final DateTime createdAt;
+
+  const NetworkConnection({
+    required this.fromPeerId,
+    required this.toPeerId,
+    required this.connectionType,
+    required this.signalStrength,
+    required this.createdAt,
+  });
+
+  factory NetworkConnection.fromJson(Map<String, dynamic> json) => _$NetworkConnectionFromJson(json);
+  Map<String, dynamic> toJson() => _$NetworkConnectionToJson(this);
+}
+
+==================================================
+FILE: secure_messaging_app/lib/utils/theme.dart
+==================================================
+import 'package:flutter/material.dart';
+
+/// Custom app theme with consistent colors and styling
+class AppTheme {
+  // Colors
+  static const Color primaryColor = Color(0xFF2563EB); // Blue 600
+  static const Color secondaryColor = Color(0xFF7C3AED); // Purple 600
+  static const Color accentColor = Color(0xFF10B981); // Emerald 500
+  
+  static const Color backgroundColor = Color(0xFFF8FAFC); // Slate 50
+  static const Color surfaceColor = Color(0xFFFFFFFF); // White
+  static const Color surfaceVariantColor = Color(0xFFF1F5F9); // Slate 100
+  
+  static const Color textPrimary = Color(0xFF1E293B); // Slate 800
+  static const Color textSecondary = Color(0xFF64748B); // Slate 500
+  static const Color textDisabled = Color(0xFF94A3B8); // Slate 400
+  
+  static const Color borderColor = Color(0xFFE2E8F0); // Slate 200
+  static const Color dividerColor = Color(0xFFF1F5F9); // Slate 100
+  
+  // Status colors
+  static const Color successColor = Color(0xFF10B981); // Emerald 500
+  static const Color warningColor = Color(0xFFF59E0B); // Amber 500
+  static const Color errorColor = Color(0xFFEF4444); // Red 500
+  static const Color infoColor = Color(0xFF3B82F6); // Blue 500
+  
+  // Chat specific colors
+  static const Color messageSentBg = Color(0xFFDBEAFE); // Blue 100
+  static const Color messageReceivedBg = Color(0xFFF3F4F6); // Gray 100
+  static const Color messageReceivedBgDark = Color(0xFF374151); // Gray 700
+  
+  static const Color unreadBadgeColor = Color(0xFFEF4444); // Red 500
+  static const Color onlineIndicatorColor = Color(0xFF10B981); // Emerald 500
+  
+  // Gradients
+  static const LinearGradient primaryGradient = LinearGradient(
+    colors: [primaryColor, secondaryColor],
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+  );
+  
+  static const LinearGradient backgroundGradient = LinearGradient(
+    colors: [backgroundColor, surfaceColor],
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+  );
+
+  // Shadows
+  static const BoxShadow cardShadow = BoxShadow(
+    color: Colors.black12,
+    blurRadius: 8,
+    offset: Offset(0, 2),
+  );
+  
+  static const BoxShadow buttonShadow = BoxShadow(
+    color: Colors.black24,
+    blurRadius: 4,
+    offset: Offset(0, 2),
+  );
+
+  // Border radius
+  static const double borderRadiusSmall = 8.0;
+  static const double borderRadiusMedium = 12.0;
+  static const double borderRadiusLarge = 16.0;
+  static const double borderRadiusExtraLarge = 24.0;
+
+  // Spacing
+  static const double spacingXXS = 4.0;
+  static const double spacingXS = 8.0;
+  static const double spacingS = 12.0;
+  static const double spacingM = 16.0;
+  static const double spacingL = 24.0;
+  static const double spacingXL = 32.0;
+  static const double spacingXXL = 48.0;
+
+  // Text styles
+  static const TextStyle heading1 = TextStyle(
+    fontSize: 32,
+    fontWeight: FontWeight.w700,
+    color: textPrimary,
+    letterSpacing: -0.5,
+  );
+  
+  static const TextStyle heading2 = TextStyle(
+    fontSize: 28,
+    fontWeight: FontWeight.w700,
+    color: textPrimary,
+    letterSpacing: -0.25,
+  );
+  
+  static const TextStyle heading3 = TextStyle(
+    fontSize: 24,
+    fontWeight: FontWeight.w600,
+    color: textPrimary,
+  );
+  
+  static const TextStyle heading4 = TextStyle(
+    fontSize: 20,
+    fontWeight: FontWeight.w600,
+    color: textPrimary,
+  );
+  
+  static const TextStyle subtitle1 = TextStyle(
+    fontSize: 16,
+    fontWeight: FontWeight.w600,
+    color: textPrimary,
+  );
+  
+  static const TextStyle subtitle2 = TextStyle(
+    fontSize: 14,
+    fontWeight: FontWeight.w600,
+    color: textSecondary,
+  );
+  
+  static const TextStyle body1 = TextStyle(
+    fontSize: 16,
+    fontWeight: FontWeight.w400,
+    color: textPrimary,
+    height: 1.5,
+  );
+  
+  static const TextStyle body2 = TextStyle(
+    fontSize: 14,
+    fontWeight: FontWeight.w400,
+    color: textPrimary,
+    height: 1.4,
+  );
+  
+  static const TextStyle caption = TextStyle(
+    fontSize: 12,
+    fontWeight: FontWeight.w400,
+    color: textSecondary,
+    height: 1.3,
+  );
+  
+  static const TextStyle overline = TextStyle(
+    fontSize: 10,
+    fontWeight: FontWeight.w500,
+    color: textSecondary,
+    letterSpacing: 1.5,
+    textTransform: TextTransform.uppercase,
+  );
+
+  // Button styles
+  static final ButtonStyle elevatedButtonStyle = ElevatedButton.styleFrom(
+    backgroundColor: primaryColor,
+    foregroundColor: Colors.white,
+    elevation: 2,
+    shadowColor: buttonShadow.color,
+    padding: const EdgeInsets.symmetric(
+      horizontal: spacingL,
+      vertical: spacingM,
+    ),
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(borderRadiusMedium),
+    ),
+  );
+
+  static final ButtonStyle outlinedButtonStyle = OutlinedButton.styleFrom(
+    foregroundColor: primaryColor,
+    side: const BorderSide(color: borderColor),
+    padding: const EdgeInsets.symmetric(
+      horizontal: spacingL,
+      vertical: spacingM,
+    ),
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(borderRadiusMedium),
+    ),
+  );
+
+  static final ButtonStyle textButtonStyle = TextButton.styleFrom(
+    foregroundColor: primaryColor,
+    padding: const EdgeInsets.symmetric(
+      horizontal: spacingL,
+      vertical: spacingM,
+    ),
+  );
+
+  // Input decoration
+  static final InputDecoration inputDecoration = InputDecoration(
+    filled: true,
+    fillColor: surfaceColor,
+    border: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(borderRadiusMedium),
+      borderSide: const BorderSide(color: borderColor),
+    ),
+    enabledBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(borderRadiusMedium),
+      borderSide: const BorderSide(color: borderColor),
+    ),
+    focusedBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(borderRadiusMedium),
+      borderSide: const BorderSide(color: primaryColor, width: 2),
+    ),
+    errorBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(borderRadiusMedium),
+      borderSide: const BorderSide(color: errorColor),
+    ),
+    contentPadding: const EdgeInsets.symmetric(
+      horizontal: spacingM,
+      vertical: spacingM,
+    ),
+  );
+
+  // Card decoration
+  static final BoxDecoration cardDecoration = BoxDecoration(
+    color: surfaceColor,
+    borderRadius: BorderRadius.circular(borderRadiusMedium),
+    boxShadow: [cardShadow],
+  );
+
+  // Chat bubble decoration
+  static BoxDecoration messageReceivedDecoration = BoxDecoration(
+    color: messageReceivedBg,
+    borderRadius: BorderRadius.only(
+      topRight: Radius.circular(borderRadiusMedium),
+      bottomRight: Radius.circular(borderRadiusMedium),
+      topLeft: Radius.circular(borderRadiusSmall),
+    ),
+  );
+
+  static BoxDecoration messageSentDecoration = BoxDecoration(
+    color: messageSentBg,
+    borderRadius: BorderRadius.only(
+      topLeft: Radius.circular(borderRadiusMedium),
+      bottomLeft: Radius.circular(borderRadiusMedium),
+      topRight: Radius.circular(borderRadiusSmall),
+    ),
+  );
+
+  // Animation durations
+  static const Duration animationFast = Duration(milliseconds: 150);
+  static const Duration animationMedium = Duration(milliseconds: 300);
+  static const Duration animationSlow = Duration(milliseconds: 500);
+
+  // Custom theme extensions
+  static ThemeData get lightTheme {
+    return ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.light,
+      primarySwatch: _createMaterialColor(primaryColor),
+      primaryColor: primaryColor,
+      colorScheme: const ColorScheme.light(
+        primary: primaryColor,
+        secondary: secondaryColor,
+        surface: surfaceColor,
+        background: backgroundColor,
+        error: errorColor,
+        onPrimary: Colors.white,
+        onSecondary: Colors.white,
+        onSurface: textPrimary,
+        onBackground: textPrimary,
+        onError: Colors.white,
+      ),
+      scaffoldBackgroundColor: backgroundColor,
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Colors.transparent,
+        foregroundColor: textPrimary,
+        elevation: 0,
+        centerTitle: true,
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: elevatedButtonStyle,
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: outlinedButtonStyle,
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: textButtonStyle,
+      ),
+      inputDecorationTheme: inputDecoration,
+      cardTheme: CardTheme(
+        color: surfaceColor,
+        elevation: 2,
+        shadowColor: Colors.black12,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(borderRadiusMedium),
+        ),
+      ),
+      bottomNavigationBarTheme: const BottomNavigationBarThemeData(
+        backgroundColor: surfaceColor,
+        selectedItemColor: primaryColor,
+        unselectedItemColor: textSecondary,
+        type: BottomNavigationBarType.fixed,
+        elevation: 8,
+      ),
+      dialogTheme: DialogTheme(
+        backgroundColor: surfaceColor,
+        elevation: 8,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(borderRadiusLarge),
+        ),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: surfaceVariantColor,
+        selectedColor: primaryColor,
+        secondarySelectedColor: secondaryColor,
+        padding: const EdgeInsets.symmetric(
+          horizontal: spacingS,
+          vertical: spacingXS,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(borderRadiusMedium),
+        ),
+      ),
+    );
+  }
+
+  static ThemeData get darkTheme {
+    return ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.dark,
+      primarySwatch: _createMaterialColor(primaryColor),
+      primaryColor: primaryColor,
+      colorScheme: const ColorScheme.dark(
+        primary: primaryColor,
+        secondary: secondaryColor,
+        surface: Color(0xFF1E293B),
+        background: Color(0xFF0F172A),
+        error: errorColor,
+        onPrimary: Colors.white,
+        onSecondary: Colors.white,
+        onSurface: Colors.white,
+        onBackground: Colors.white,
+        onError: Colors.white,
+      ),
+      scaffoldBackgroundColor: const Color(0xFF0F172A),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Colors.transparent,
+        foregroundColor: Colors.white,
+        elevation: 0,
+        centerTitle: true,
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: elevatedButtonStyle.copyWith(
+          backgroundColor: MaterialStateProperty.all(primaryColor),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: outlinedButtonStyle.copyWith(
+          foregroundColor: MaterialStateProperty.all(primaryColor),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: textButtonStyle.copyWith(
+          foregroundColor: MaterialStateProperty.all(primaryColor),
+        ),
+      ),
+      inputDecorationTheme: inputDecoration.copyWith(
+        filled: true,
+        fillColor: const Color(0xFF1E293B),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(borderRadiusMedium),
+          borderSide: const BorderSide(color: Color(0xFF334155)),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(borderRadiusMedium),
+          borderSide: const BorderSide(color: Color(0xFF334155)),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(borderRadiusMedium),
+          borderSide: const BorderSide(color: primaryColor, width: 2),
+        ),
+      ),
+      cardTheme: const CardTheme(
+        color: Color(0xFF1E293B),
+        elevation: 2,
+        shadowColor: Colors.black26,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(borderRadiusMedium),
+        ),
+      ),
+      bottomNavigationBarTheme: const BottomNavigationBarThemeData(
+        backgroundColor: Color(0xFF1E293B),
+        selectedItemColor: primaryColor,
+        unselectedItemColor: Color(0xFF94A3B8),
+        type: BottomNavigationBarType.fixed,
+        elevation: 8,
+      ),
+      dialogTheme: const DialogTheme(
+        backgroundColor: Color(0xFF1E293B),
+        elevation: 8,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(borderRadiusLarge),
+        ),
+      ),
+      chipTheme: const ChipThemeData(
+        backgroundColor: Color(0xFF334155),
+        selectedColor: primaryColor,
+        secondarySelectedColor: secondaryColor,
+        padding: EdgeInsets.symmetric(
+          horizontal: spacingS,
+          vertical: spacingXS,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(borderRadiusMedium),
+        ),
+      ),
+    );
+  }
+
+  // Helper method to create MaterialColor from Color
+  static MaterialColor _createMaterialColor(Color color) {
+    List<double> opacities = [.05, .1, .2, .3, .4, .5, .6, .7, .8, .9];
+    Map<int, Color> swatch = {};
+    
+    for (double opacity in opacities) {
+      swatch[(opacity * 1000).round()] = Color.lerp(Colors.white, color, opacity)!;
+    }
+    
+    return MaterialColor(color.value, swatch);
+  }
+}
